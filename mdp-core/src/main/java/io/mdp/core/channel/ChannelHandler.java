@@ -1,5 +1,6 @@
 package io.mdp.core.channel;
 
+import io.mdp.core.api.FeedChannel;
 import io.mdp.core.api.FeedDecoder;
 import io.mdp.core.api.FeedType;
 import io.mdp.core.api.PacketHeaderReader;
@@ -21,7 +22,7 @@ import org.agrona.concurrent.EpochNanoClock;
  * decoder wants them) and the definition lines, arbitrates each feed, and drives the decoder.
  * Owned by a single agent thread.
  */
-public final class ChannelHandler implements AutoCloseable
+public final class ChannelHandler implements FeedChannel
 {
     private final int channelId;
     private final int venueId;

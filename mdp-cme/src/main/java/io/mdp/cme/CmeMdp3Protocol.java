@@ -2,7 +2,7 @@ package io.mdp.cme;
 
 import io.mdp.core.api.DecoderContext;
 import io.mdp.core.api.FeedDecoder;
-import io.mdp.core.api.FeedProtocol;
+import io.mdp.core.api.PacketFeedProtocol;
 import io.mdp.core.api.PacketHeaderReader;
 
 /**
@@ -15,7 +15,7 @@ import io.mdp.core.api.PacketHeaderReader;
  *       snapshot needed. Only for benchmarks and replays that begin at a known clean state.</li>
  * </ul>
  */
-public final class CmeMdp3Protocol implements FeedProtocol
+public final class CmeMdp3Protocol extends PacketFeedProtocol
 {
     public static final String NAME = "cme-mdp3";
     public static final int VENUE_ID = 1;

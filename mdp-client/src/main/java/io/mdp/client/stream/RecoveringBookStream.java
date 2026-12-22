@@ -295,7 +295,10 @@ public final class RecoveringBookStream
         imageIncrementalSeq = s;
         imageEntriesExpected = begin.entryCount();
         imageEntries = 0;
-        imageStale = begin.bookStale() != 0 || begin.channelStale() != 0;
+        // A book's own flag already reflects channel-wide stale/recovery events at the feed. channelStale only
+        // says whether the channel was recovered as a whole, which venues that recover per instrument
+        // (Binance, Coinbase) never do, so it must not make a live book stale (finding I-10).
+        imageStale = begin.bookStale() != 0;
         imageBook = books.getOrCreateBook(type, begin.instrumentId(), imageChannelId, begin.priceExponent(),
             begin.sizeExponent());
         imageBook.clear();

@@ -1,6 +1,6 @@
 # MDP Serving Layer and Crypto Feeds
 
-Status: **v1.1**, after three review rounds (§9). Step 1 of the delivery plan (§8) is implemented; findings from implementing it are in §11.
+Status: **v1.2**, after three review rounds (§9). Steps 1 and 2 of the delivery plan (§8) are implemented; findings from implementing them are in §11 and §12.
 Companion to [DESIGN.md](../DESIGN.md), which covers ingestion (CME MDP 3.0, Euronext Optiq).
 
 This document answers two questions:
@@ -230,7 +230,7 @@ Binance's documented procedure (verify against current docs before implementing)
 7. Quantities are absolute; `0` removes the level.
 
 Mapping to the contract:
-- each applied diff becomes one event with one `bookSeq` increment;
+- each applied diff becomes one event (its last `BookUpdate` carries `lastInEvent`); `bookSeq` was dropped in step 1 (I-5);
 - the venue `u` goes into `instrumentSeq`;
 - the event time `E` goes into `exchangeTimeNs` (millisecond resolution, documented as such).
 
@@ -302,7 +302,7 @@ A reconnect of a connection carrying 300 symbols means 300 REST snapshots. Binan
 | Area | Change | Risk |
 |---|---|---|
 | `mdp-schema` | v2: `streamSeq`, `bookSeq`, `sizeExponent`, tick/lot size, snapshot templates | Additive; existing tests need sizes at exponent 0 |
-| `mdp-core` SPI | `FeedProtocol.newChannel`, plus `PacketFeedProtocol` base class for CME and Optiq | Mechanical refactor; all 30 tests must stay green |
+| `mdp-core` SPI | `FeedProtocol.newChannel`, plus `PacketFeedProtocol` base class for CME and Optiq | Mechanical refactor; all 30 tests must stay green (done in step 2: they did) |
 | Normalizer | Assign `streamSeq` and `bookSeq`; publish the snapshot-loop and refdata streams | New code on the normalizer thread; the snapshot loop runs on its own agent, from a book copy |
 | New modules | `mdp-client`, `mdp-api`, `mdp-crypto-core`, `mdp-binance`, `mdp-coinbase` | — |
 | Build | Gradle rule: `mdp-api` must not depend on `mdp-core` | — |
@@ -397,3 +397,50 @@ Not done in step 1, and still open:
 - Books for instruments that never update after a consumer joins appear only once they update, because the snapshot stream is read only while recovering (R3-3).
 
 Benchmark after step 1 (same M2 laptop): p50 unchanged at 125 ns inline and 250 ns for the ring buffer and Aeron IPC. Over three runs, two showed a one-off allocation in a single scenario (176 and 1,544 bytes over about 500k packets) and the third showed none. That pattern points to warm-up effects, not a per-packet cost; it has not been investigated further.
+
+---
+
+## 12. Implementation findings (step 2)
+
+Step 2 is implemented: the plug-in interface split (§5.1), `mdp-crypto-core` and `mdp-binance` (depth and trades, one connection per channel).
+
+- **Interface split.** `FeedProtocol` is now `name()`, `venueId()` and `newChannel(ChannelContext)`, returning a `FeedChannel` that `FeedHandlerAgent` polls. CME and Optiq extend `PacketFeedProtocol`, which builds today's `ChannelHandler`; their code did not change beyond the base class. The gateway role (raw packet relay) accepts only packet protocols and says so.
+- **`mdp-crypto-core`:**
+  - `PriceBook`: full depth with CME-style top-N emission;
+  - `BookEmitter`: writes `BookUpdate`s and holds one message back so the last of each event carries `lastInEvent`;
+  - `Json`, `Decimals` and `LevelArrays`: an allocation-free scanner and exact decimal-to-mantissa parsing;
+  - `WsConnection`: a Netty client that hands frames to the feed thread through a single-producer ring and handles reconnect and idle timeout;
+  - `SnapshotFetcher`: JDK HTTP client, with responses returned through a ring;
+  - `WeightBudget` and `ResyncScheduler`.
+- **`mdp-binance`:** `BinanceChannel` implements the §5.2 procedure per symbol. Defaults are the market-data-only endpoints (`data-stream.binance.vision`, `data-api.binance.vision`) and exponent -8, which is exact for every Binance number.
+
+Acceptance:
+- **Live:** `BinanceLiveCheck` (opt-in with `-Dmdp.live=true`) synced BTC, ETH, SOL, BNB and XRP against USDT and checked the downstream top 10 at random checkpoints. At each checkpoint it fetched a fresh `GET /api/v3/depth` and brought it forward with the same diffs in an independent reference book (BigDecimal, TreeMap). All 26 checkpoints over two runs (60 s and 90 s) matched, with 0 gaps and 0 parse errors over 7k depth events and 14k trades.
+- **Fake venue:** `FakeBinanceVenue` is a Netty WebSocket and REST server with real books. It drives one test per §5.2/§5.5 failure case:
+  - initial sync while the stream is busy;
+  - a snapshot older than the first buffered event;
+  - an update-id gap, which stales only that symbol;
+  - a disconnect during sync, with late snapshot responses ignored;
+  - 429, then 418, with `Retry-After` respected;
+  - coverage lost, then resync.
+  A further test measures **0 bytes allocated on the feed thread** in steady state over 40k diffs.
+- **Launcher:** `CryptoDeploymentTest` runs a Binance normalizer over Aeron with the snapshot loop from step 1. A consumer present from the start and one that joins while the venue is busy both end with the venue's books.
+
+| Id | Finding | Resolution |
+|---|---|---|
+| I-10 | **Contract bug from step 1.** A recovering consumer treated an image as stale if *either* the book *or its channel* was stale at the feed. CME recovers whole channels, so the channel goes live. Binance recovers per symbol and the channel is never "recovered" as a whole, so every Binance image arrived stale and recovering consumers kept the books stale indefinitely. Found by the launcher test, not the unit tests, because the unit tests' fake publisher always sent `bookStale=0` | Only the book's own flag decides (it already reflects channel-wide events at the feed). `channelStale` stays in the image as information. The fake publisher in `RecoveringBookStreamTest` now behaves like the real one, and a new test covers per-instrument recovery with no channel recovery (it fails without the fix) |
+| I-11 | **Coverage: a gap the Binance procedure does not mention.** A REST snapshot holds only the best `limit` levels, and diffs only report levels that change, so a level below the snapshot that never changes is invisible. Once the top 10 moves past the snapshot boundary, the book shows a wrong top of book with no gap in the update ids | `PriceBook` records the boundary per side (and narrows it if its capacity ever forces it to drop levels). When the top N reaches past the boundary, the symbol goes stale and resyncs (`mdp.crypto.coverage_resyncs`) |
+| I-12 | §5.5 proposed the smallest snapshot that covers top N "plus a margin" in levels. The margin has to be in *price*. With `limit=100`, BTCUSDT (0.01 tick) covers about a dollar per side, and the live run hit the I-11 guard after 45 s | Default `limit=1000` (weight 50). A 90 s live run then had 0 coverage resyncs. A smarter policy (size the snapshot by recent price range) is left for step 4 |
+| I-13 | Binance's REST weight is per IP, but channels are separate objects | One `WeightBudget` per protocol instance, shared by its channels. This requires all of them on one feed thread, which is how the launcher runs them. The budget takes the larger of its own count and the venue's `X-MBX-USED-WEIGHT-1M` |
+| I-14 | §5.5 says "stop on 418". A ban carries `Retry-After` (2 minutes to 3 days) | Pause for `Retry-After` and resume after it, with an ERROR log and `mdp.rest.banned` counter for alerting. Other 4xx answers (bad symbol) disable that symbol; 5xx and transport errors pause snapshots for 1 s |
+| I-15 | The design says to wrap Netty's `ByteBuf` with `UnsafeBuffer` on the decoding thread. Netty recycles the buffer once the handler returns, so the feed thread cannot read it later | The event-loop thread copies each frame into an Agrona `OneToOneRingBuffer` (one copy, no allocation for direct buffers). A full ring loses a frame, so it closes the connection and sets an overflow flag: the venue sees a disconnect and resyncs instead of running on a book with a hole |
+
+Not done in step 2, still open:
+- Hot-hot connections, smarter resync priorities, and snapshot sizing by price range (step 4).
+- Coinbase (step 5).
+- The `.wsrec` recorder and replay-determinism test (§5.7). Determinism is covered for CME captures only.
+- Binance SBE market-data streams (they need an API key) and deriving exponents, tick and lot from `exchangeInfo`. Exponents are configured, with default -8.
+- Proactive reconnect before Binance's 24-hour limit or on `serverShutdown`. Today this is handled as an ordinary disconnect and resync.
+- A latency profile for the crypto path (frame receive to listener). The WAN dominates it (§5.6).
+- Symbol lookup is a linear scan per message. Fine for tens of symbols per connection; needs a hash for hundreds.
+

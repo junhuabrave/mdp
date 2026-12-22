@@ -7,6 +7,11 @@ import java.util.ServiceLoader;
 /**
  * A venue protocol plug-in, discovered through {@link ServiceLoader}.
  * <p>
+ * The protocol builds its own channel, because venues differ in transport, sequencing and recovery:
+ * UDP multicast venues extend {@link PacketFeedProtocol} and get A/B arbitration and snapshot-line
+ * handling for free; session-oriented venues (WebSocket plus REST) build their own {@link FeedChannel}.
+ * Both write the same normalized schema to the {@link io.mdp.core.sink.NormalizedSink}.
+ * <p>
  * To add a venue: implement this interface, list it in
  * {@code META-INF/services/io.mdp.core.api.FeedProtocol}, and select it with {@code mdp.protocol=<name>}.
  */
@@ -18,9 +23,7 @@ public interface FeedProtocol
     /** Venue id written to every normalized event. */
     int venueId();
 
-    PacketHeaderReader packetHeader();
-
-    FeedDecoder newDecoder(DecoderContext context);
+    FeedChannel newChannel(ChannelContext context);
 
     static FeedProtocol load(final String name)
     {

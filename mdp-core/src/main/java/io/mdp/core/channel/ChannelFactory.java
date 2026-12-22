@@ -4,7 +4,10 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import io.aeron.Aeron;
+import io.mdp.core.api.ChannelContext;
+import io.mdp.core.api.FeedDecoder;
 import io.mdp.core.api.FeedType;
+import io.mdp.core.api.PacketHeaderReader;
 import io.mdp.core.arbitration.LineArbitrator;
 import io.mdp.core.config.MdpConfig;
 import io.mdp.core.transport.AeronPacketSource;
@@ -24,6 +27,8 @@ import org.agrona.concurrent.EpochNanoClock;
  */
 public final class ChannelFactory
 {
+    private static final System.Logger LOG = System.getLogger("mdp");
+
     private ChannelFactory()
     {
     }
@@ -79,6 +84,23 @@ public final class ChannelFactory
             }
         }
         return sources;
+    }
+
+    /** Builds a packet channel: incremental, snapshot and definition lines from config, arbitrated per feed. */
+    public static ChannelHandler packetChannel(
+        final ChannelContext ctx, final int venueId, final PacketHeaderReader headerReader, final FeedDecoder decoder)
+    {
+        final MdpConfig config = ctx.config();
+        final int channelId = ctx.channelId();
+        final PcapReplays replays = new PcapReplays(ctx.clock()); // a channel's lines share one replay per file
+        final PacketSource[] incremental = sources(config, channelId, FeedType.INCREMENTAL, ctx.aeron(), ctx.clock(), replays);
+        final PacketSource[] snapshot = sources(config, channelId, FeedType.SNAPSHOT, ctx.aeron(), ctx.clock(), replays);
+        final PacketSource[] definition = sources(config, channelId, FeedType.DEFINITION, ctx.aeron(), ctx.clock(), replays);
+        LOG.log(System.Logger.Level.INFO, String.format("channel %d: %d incremental, %d snapshot, %d definition lines",
+            channelId, incremental.length, snapshot.length, definition.length));
+        return new ChannelHandler(channelId, venueId, headerReader, decoder, ctx.sink(),
+            incremental, snapshot, definition, arbitration(config), ctx.metrics(), ctx.clock(),
+            config.getInt("mdp.pollLimit", 16));
     }
 
     public static LineArbitrator.Config arbitration(final MdpConfig config)

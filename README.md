@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/junhuabrave/mdp/actions/workflows/ci.yml/badge.svg)](https://github.com/junhuabrave/mdp/actions/workflows/ci.yml)
 
-Java 21 feed handler for SBE exchange market data: **CME MDP 3.0** and **Euronext Optiq MDG**. It is built on **Aeron**, **SBE** and **Agrona**, with OpenTelemetry → Prometheus → Grafana observability.
+Java 21 feed handler for exchange and crypto market data: **CME MDP 3.0**, **Euronext Optiq MDG** and **Binance spot**, normalized into one SBE schema. It is built on **Aeron**, **SBE**, **Agrona** and **Netty**, with OpenTelemetry → Prometheus → Grafana observability.
 
 - **Zero allocation on the hot path**, measured with zero bytes over 4M packets (see [latency profile](#latency-profile)).
 - **A/B line arbitration**: first arrival wins, a reorder buffer holds early packets, gaps are declared after a timeout, and sequence resets are handled with epochs.
 - **Data resilience**: per-instrument (CME RptSeq) and channel-level gap detection, snapshot recovery, and explicit `BOOK_STALE` / `RECOVERY_COMPLETE` events downstream.
 - **One codebase, two deployment shapes**: all-in-one JVM, or split gateway → normalizer → consumers over Aeron.
-- **Pluggable venues** through a `FeedProtocol` SPI. CME and Optiq are two modules; add yours the same way.
+- **Pluggable venues** through a `FeedProtocol` SPI, for both multicast packet feeds (CME, Optiq) and WebSocket/REST sessions (Binance: per-symbol snapshot-plus-diff sync, checked against live Binance books).
 
 Architecture, the resilience model and the review log are in [DESIGN.md](DESIGN.md).
 The serving layer (subscription API, entitlements, history) and crypto venues are designed in [docs/DESIGN-API-CRYPTO.md](docs/DESIGN-API-CRYPTO.md).
@@ -30,6 +30,8 @@ The serving layer (subscription API, entitlements, history) and crypto venues ar
 | `mdp-core` | Transports (UDP multicast/unicast, Aeron, pcap/pcapng replay, in-memory), `LineArbitrator`, recovery helpers, sinks (ring buffer, Aeron, inline), `BookManager`, agents, metrics |
 | `mdp-cme` | CME MDP 3.0 schema subset, `CmeFeedDecoder` (RptSeq recovery), `CmePacketWriter` |
 | `mdp-euronext` | Optiq MDG schema subset, `OptiqFeedDecoder` (snapshot and buffered-replay recovery), `OptiqPacketWriter` |
+| `mdp-crypto-core` | Crypto venue building blocks: `PriceBook` (full depth, emits CME-style top-N levels), allocation-free JSON and decimal parsing, Netty `WsConnection`, REST `SnapshotFetcher`, per-IP `WeightBudget` |
+| `mdp-binance` | `BinanceChannel`: depth diffs and trades over one WebSocket, REST snapshots, per-symbol sync and resync; `FakeBinanceVenue` test fixture |
 | `mdp-otel` | `OtelCountersExporter`: counters, gauges and latency percentiles over OTLP, plus JVM runtime metrics |
 | `mdp-app` | Launcher for every role, `FeedSimulator` (loss injection), `LatencyBenchmark` |
 | `config/` | Example properties for each role |
@@ -40,7 +42,7 @@ The serving layer (subscription API, entitlements, history) and crypto venues ar
 Requires JDK 21.
 
 ```bash
-./gradlew build                      # SBE codegen, compile, 37 tests (incl. end-to-end UDP, capture replay, late-joining consumer)
+./gradlew build                      # SBE codegen, compile, 53 tests (incl. end-to-end UDP, capture replay, late-joining consumer, fake Binance venue)
 ./gradlew :mdp-app:installDist       # launcher at mdp-app/build/install/mdp-app/bin/mdp-app
 ```
 
@@ -118,7 +120,21 @@ mdp-app/build/install/mdp-app/bin/mdp-app config/replay-cme.properties
 
 When the file ends, the log prints a summary of packets delivered per line and packets skipped (unmatched, non-UDP, fragments, truncated). Use `speed=max` for fast regression runs. `DeploymentModesTest` replays a lossy capture twice and checks the books come out identical.
 
-### 5. Benchmark
+### 5. Crypto: Binance spot
+
+```bash
+mdp-app/build/install/mdp-app/bin/mdp-app config/all-in-one-binance.properties
+```
+
+This connects to Binance's public market-data endpoints (no API key). Each symbol syncs as Binance documents: buffer the diffs, take a REST snapshot, check `U`/`u`, then replay. A gap in update ids, a disconnect or a top of book that moves past the snapshot makes only the affected symbols stale until they resync. REST snapshots are rate limited per IP, and `Retry-After` is honored on 429 and 418. Books and trades come out in the same normalized schema as CME, so the split deployment, the snapshot loop and late-joining consumers work unchanged (`mdp.mode=normalizer`).
+
+To check the books against Binance itself (each checkpoint fetches a fresh `GET /api/v3/depth` and compares it, brought forward with an independent reference book):
+
+```bash
+./gradlew :mdp-binance:test --tests '*BinanceLiveCheck*' -Dmdp.live=true -Dmdp.live.seconds=60
+```
+
+### 6. Benchmark
 
 ```bash
 mdp-app/build/install/mdp-app/bin/mdp-app benchmark --rate 100000 --seconds 10 --warmup 5
@@ -159,7 +175,9 @@ How to read this:
 
 ## Extending
 
-**New venue.** Create `mdp-<venue>` with its SBE XML in `src/main/sbe/` (the build generates codecs). Implement `PacketHeaderReader`, `FeedDecoder` and `FeedProtocol`, and list the class in `META-INF/services/io.mdp.core.api.FeedProtocol`. Select it with `mdp.protocol=<name>`. The arbitrator, sinks, books, metrics and deployment modes come for free. `InstrumentStateTable` (per-instrument sequencing) and `PacketReplayBuffer` (snapshot plus replay) cover both common recovery styles.
+**New packet venue.** Create `mdp-<venue>` with its SBE XML in `src/main/sbe/` (the build generates codecs). Implement `PacketHeaderReader` and `FeedDecoder`, extend `PacketFeedProtocol`, and list the class in `META-INF/services/io.mdp.core.api.FeedProtocol`. Select it with `mdp.protocol=<name>`. The arbitrator, sinks, books, metrics and deployment modes come for free. `InstrumentStateTable` (per-instrument sequencing) and `PacketReplayBuffer` (snapshot plus replay) cover both common recovery styles.
+
+**New session venue** (WebSocket/REST). Implement `FeedProtocol.newChannel` returning a `FeedChannel`, built from `mdp-crypto-core`: `WsConnection` for the stream, `SnapshotFetcher` and `ResyncScheduler` for snapshots, `PriceBook` and `BookEmitter` for the normalized book. `BinanceChannel` is the worked example.
 
 **Consumer logic.** Implement `BookListener` (books with stale state) or `MarketDataListener` (raw normalized flyweights).
 

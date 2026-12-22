@@ -17,12 +17,12 @@ import io.mdp.client.consumer.NormalizedDispatcher;
 import io.mdp.client.consumer.NormalizedMessageHandler;
 import io.mdp.client.stream.MdpStreamClient;
 import io.mdp.client.stream.RecoveringBookStream;
-import io.mdp.core.api.DecoderContext;
+import io.mdp.core.api.ChannelContext;
+import io.mdp.core.api.FeedChannel;
 import io.mdp.core.api.FeedDecoder;
 import io.mdp.core.api.FeedProtocol;
 import io.mdp.core.api.FeedType;
-import io.mdp.core.channel.ChannelFactory;
-import io.mdp.core.channel.ChannelHandler;
+import io.mdp.core.api.PacketFeedProtocol;
 import io.mdp.core.channel.FeedHandlerAgent;
 import io.mdp.core.config.MdpConfig;
 import io.mdp.core.consumer.LatencyProbe;
@@ -37,8 +37,6 @@ import io.mdp.core.sink.NormalizedSink;
 import io.mdp.core.sink.RingBufferSink;
 import io.mdp.core.snapshot.SnapshotPublisherAgent;
 import io.mdp.core.transport.AeronPacketRelay;
-import io.mdp.core.transport.PacketSource;
-import io.mdp.core.transport.pcap.PcapReplays;
 import io.mdp.otel.OtelCountersExporter;
 import org.agrona.BufferUtil;
 import org.agrona.CloseHelper;
@@ -153,7 +151,7 @@ public final class FeedHandlerApp implements AutoCloseable
         final NormalizedMessageHandler consumerHandler = consumerHandler(listener);
 
         final String pipeline = config.get("mdp.pipeline", "ringbuffer");
-        final List<ChannelHandler> channels = new ArrayList<>();
+        final List<FeedChannel> channels = new ArrayList<>();
         if ("inline".equals(pipeline))
         {
             for (final int channelId : config.channels())
@@ -177,7 +175,7 @@ public final class FeedHandlerApp implements AutoCloseable
             startAgent(new RingBufferConsumerAgent(ringBuffer, consumerHandler, 256, metrics, "ring"),
                 config.get("mdp.idle.consumer", "busy-spin"));
         }
-        startAgent(new FeedHandlerAgent("main", channels.toArray(new ChannelHandler[0]), metrics),
+        startAgent(new FeedHandlerAgent("main", channels.toArray(new FeedChannel[0]), metrics),
             config.get("mdp.idle.receiver", "busy-spin"));
         startExporter();
     }
@@ -186,8 +184,13 @@ public final class FeedHandlerApp implements AutoCloseable
     {
         connectAeron();
         initMetrics();
-        final FeedProtocol protocol = FeedProtocol.load(config.protocol());
-        final List<ChannelHandler> channels = new ArrayList<>();
+        final FeedProtocol loaded = FeedProtocol.load(config.protocol());
+        if (!(loaded instanceof final PacketFeedProtocol protocol))
+        {
+            throw new IllegalArgumentException("the gateway role relays sequenced packets; protocol " + loaded.name() +
+                " has no packet lines (run it as all-in-one or normalizer)");
+        }
+        final List<FeedChannel> channels = new ArrayList<>();
         for (final int channelId : config.channels())
         {
             final String prefix = MdpConfig.channelPrefix(channelId);
@@ -199,9 +202,9 @@ public final class FeedHandlerApp implements AutoCloseable
             closeables.add(incremental);
             closeables.add(snapshot);
             final FeedDecoder relay = new AeronPacketRelay(incremental, snapshot, metrics, channelId);
-            channels.add(newChannelHandler(protocol, channelId, relay, null));
+            channels.add(protocol.newChannel(context(channelId, null), relay));
         }
-        startAgent(new FeedHandlerAgent("gateway", channels.toArray(new ChannelHandler[0]), metrics),
+        startAgent(new FeedHandlerAgent("gateway", channels.toArray(new FeedChannel[0]), metrics),
             config.get("mdp.idle.receiver", "busy-spin"));
         startExporter();
     }
@@ -221,12 +224,12 @@ public final class FeedHandlerApp implements AutoCloseable
         }
         final NormalizedSink sink = new AeronSink(output,
             BackPressurePolicy.valueOf(config.get("mdp.backpressure", "DROP_AND_MARK_STALE")), metrics, "normalized");
-        final List<ChannelHandler> channels = new ArrayList<>();
+        final List<FeedChannel> channels = new ArrayList<>();
         for (final int channelId : config.channels())
         {
             channels.add(buildChannel(protocol, channelId, sink));
         }
-        startAgent(new FeedHandlerAgent("normalizer", channels.toArray(new ChannelHandler[0]), metrics),
+        startAgent(new FeedHandlerAgent("normalizer", channels.toArray(new FeedChannel[0]), metrics),
             config.get("mdp.idle.receiver", "busy-spin"));
         startExporter();
     }
@@ -306,26 +309,14 @@ public final class FeedHandlerApp implements AutoCloseable
 
     // ------------------------------------------------------------------ building blocks
 
-    private ChannelHandler buildChannel(final FeedProtocol protocol, final int channelId, final NormalizedSink sink)
+    private FeedChannel buildChannel(final FeedProtocol protocol, final int channelId, final NormalizedSink sink)
     {
-        final FeedDecoder decoder = protocol.newDecoder(new DecoderContext(channelId, sink, metrics, config));
-        return newChannelHandler(protocol, channelId, decoder, sink);
+        return protocol.newChannel(context(channelId, sink));
     }
 
-    private ChannelHandler newChannelHandler(
-        final FeedProtocol protocol, final int channelId, final FeedDecoder decoder, final NormalizedSink sink)
+    private ChannelContext context(final int channelId, final NormalizedSink sink)
     {
-        final PcapReplays replays = new PcapReplays(clock); // a channel's lines share one replay per capture file
-        final PacketSource[] incremental =
-            ChannelFactory.sources(config, channelId, FeedType.INCREMENTAL, aeron, clock, replays);
-        final PacketSource[] snapshot = ChannelFactory.sources(config, channelId, FeedType.SNAPSHOT, aeron, clock, replays);
-        final PacketSource[] definition =
-            ChannelFactory.sources(config, channelId, FeedType.DEFINITION, aeron, clock, replays);
-        LOG.log(System.Logger.Level.INFO, String.format("channel %d: %d incremental, %d snapshot, %d definition lines",
-            channelId, incremental.length, snapshot.length, definition.length));
-        return new ChannelHandler(channelId, protocol.venueId(), protocol.packetHeader(), decoder, sink,
-            incremental, snapshot, definition, ChannelFactory.arbitration(config), metrics, clock,
-            config.getInt("mdp.pollLimit", 16));
+        return new ChannelContext(channelId, sink, metrics, config, clock, aeron);
     }
 
     private NormalizedMessageHandler consumerHandler(final BookListener listener)

@@ -44,6 +44,7 @@ class RecoveringBookStreamTest
         final PriceLevelBook truthX = new PriceLevelBook(X, CHANNEL, 10);
         final PriceLevelBook truthY = new PriceLevelBook(Y, CHANNEL, 10);
         boolean channelStale = true;
+        final java.util.Map<Long, Boolean> bookStale = new java.util.HashMap<>();
         long seq;
         long snapshotSeq;
 
@@ -57,10 +58,29 @@ class RecoveringBookStreamTest
 
         Msg event(final FeedEventType type)
         {
-            channelStale = type == FeedEventType.BOOK_STALE ? true :
-                type == FeedEventType.RECOVERY_COMPLETE ? false : channelStale;
+            return event(type, 0);
+        }
+
+        /** Like the real publisher's BookManager: a channel-wide event sets every book's flag too. */
+        Msg event(final FeedEventType type, final long instrumentId)
+        {
+            final Boolean stale = type == FeedEventType.BOOK_STALE ? Boolean.TRUE :
+                type == FeedEventType.RECOVERY_COMPLETE ? Boolean.FALSE : null;
+            if (null != stale)
+            {
+                if (instrumentId == 0)
+                {
+                    channelStale = stale;
+                    bookStale.put(X, stale);
+                    bookStale.put(Y, stale);
+                }
+                else
+                {
+                    bookStale.put(instrumentId, stale);
+                }
+            }
             final FeedEventEncoder event = new FeedEventEncoder().wrapAndApplyHeader(buffer, 0, header);
-            event.venueId(1).eventType(type).lineId((short)0).channelId(CHANNEL).instrumentId(0)
+            event.venueId(1).eventType(type).lineId((short)0).channelId(CHANNEL).instrumentId(instrumentId)
                 .fromSeq(0).toSeq(0).timeNs(0).streamSeq(++seq);
             length = MessageHeaderEncoder.ENCODED_LENGTH + event.encodedLength();
             return record(seq);
@@ -83,7 +103,8 @@ class RecoveringBookStreamTest
             final int entries = book.levels(Side.BUY) + book.levels(Side.SELL);
             final SnapshotBeginEncoder begin = new SnapshotBeginEncoder().wrapAndApplyHeader(buffer, 0, header);
             begin.venueId(1).bookType(BookType.MBP).priceExponent((byte)-2).sizeExponent((byte)0)
-                .bookStale((short)0).channelStale((short)(channelStale ? 1 : 0)).entryCount(entries)
+                .bookStale((short)(bookStale.getOrDefault(instrumentId, true) ? 1 : 0))
+                .channelStale((short)(channelStale ? 1 : 0)).entryCount(entries)
                 .channelId(CHANNEL).instrumentId(instrumentId).incrementalSeq(seq).streamSeq(++snapshotSeq).timeNs(0);
             out.add(copy(MessageHeaderEncoder.ENCODED_LENGTH + begin.encodedLength()));
             for (final Side side : new Side[]{Side.BUY, Side.SELL})
@@ -287,5 +308,29 @@ class RecoveringBookStreamTest
 
         deliverImage(stream, feed.image(X));
         assertSameBook(feed.truthX, stream.books().book(X));
+    }
+
+    @Test
+    void perInstrumentRecoveryGoesLiveWithoutChannelRecovery()
+    {
+        // Binance-style: each book recovers on its own and the channel as a whole never does
+        final Feed feed = new Feed();
+        feed.update(X, Side.BUY, UpdateAction.CLEAR, 0, 0, 0);
+        feed.update(X, Side.BUY, UpdateAction.NEW, 1, 1000, 5);
+        feed.event(FeedEventType.RECOVERY_COMPLETE, X);
+        feed.update(Y, Side.BUY, UpdateAction.NEW, 1, 2000, 1); // Y has not recovered yet
+
+        final RecoveringBookStream stream = newStream();
+        deliver(stream, feed.update(X, Side.SELL, UpdateAction.NEW, 1, 1010, 2)); // joins here
+        deliverImage(stream, feed.image(X));
+        deliverImage(stream, feed.image(Y));
+
+        assertTrue(feed.channelStale, "precondition: the channel never recovered as a whole");
+        assertFalse(stream.books().book(X).isStale(), "X recovered at the feed");
+        assertTrue(stream.books().book(Y).isStale(), "Y did not");
+        assertSameBook(feed.truthX, stream.books().book(X));
+
+        deliver(stream, feed.event(FeedEventType.RECOVERY_COMPLETE, Y));
+        assertFalse(stream.books().book(Y).isStale());
     }
 }

@@ -2,7 +2,7 @@ package io.mdp.euronext;
 
 import io.mdp.core.api.DecoderContext;
 import io.mdp.core.api.FeedDecoder;
-import io.mdp.core.api.FeedProtocol;
+import io.mdp.core.api.PacketFeedProtocol;
 import io.mdp.core.api.PacketHeaderReader;
 
 /**
@@ -15,7 +15,7 @@ import io.mdp.core.api.PacketHeaderReader;
  *   <li>{@code mdp.recovery.startLive} (default false)</li>
  * </ul>
  */
-public final class OptiqProtocol implements FeedProtocol
+public final class OptiqProtocol extends PacketFeedProtocol
 {
     public static final String NAME = "euronext-optiq";
     public static final int VENUE_ID = 2;

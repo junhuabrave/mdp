@@ -1,5 +1,6 @@
 package io.mdp.core.channel;
 
+import io.mdp.core.api.FeedChannel;
 import io.mdp.core.metrics.MetricsRegistry;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.Agent;
@@ -11,14 +12,14 @@ import org.agrona.concurrent.status.AtomicCounter;
  */
 public final class FeedHandlerAgent implements Agent
 {
-    private final ChannelHandler[] channels;
+    private final FeedChannel[] channels;
     private final String roleName;
     private final AtomicCounter dutyCycles;
     private final AtomicCounter maxCycleNs;
     private long cycleCount;
     private long windowMaxNs;
 
-    public FeedHandlerAgent(final String name, final ChannelHandler[] channels, final MetricsRegistry metrics)
+    public FeedHandlerAgent(final String name, final FeedChannel[] channels, final MetricsRegistry metrics)
     {
         this.channels = channels;
         this.roleName = "feed-handler-" + name;
@@ -30,7 +31,7 @@ public final class FeedHandlerAgent implements Agent
     {
         final long start = System.nanoTime();
         int work = 0;
-        for (final ChannelHandler channel : channels)
+        for (final FeedChannel channel : channels)
         {
             work += channel.doWork(start);
         }
@@ -59,7 +60,7 @@ public final class FeedHandlerAgent implements Agent
 
     public void onClose()
     {
-        for (final ChannelHandler channel : channels)
+        for (final FeedChannel channel : channels)
         {
             CloseHelper.quietClose(channel);
         }

@@ -4,9 +4,11 @@ dependencies {
     implementation(project(":mdp-core"))
     implementation(project(":mdp-cme"))
     implementation(project(":mdp-euronext"))
+    implementation(project(":mdp-binance"))
     implementation(project(":mdp-otel"))
     implementation("io.aeron:aeron-driver:$aeronVersion")
     implementation("io.aeron:aeron-archive:$aeronVersion")
+    testImplementation(testFixtures(project(":mdp-binance")))
 }
 val hotPathJvmArgs = listOf(
     "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",

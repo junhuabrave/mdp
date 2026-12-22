@@ -95,8 +95,11 @@ mdp/
 ├── mdp-schema     normalized SBE schema + generated codecs (depends only on Agrona)
 ├── mdp-core       interfaces, transports, arbitration, recovery helpers, ring-buffer pipeline,
 │                  order book, agents, config, metrics (Aeron/Agrona counters + HdrHistogram)
-├── mdp-cme        CME MDP 3.0 schema subset + codegen + CmeMdp3Protocol (FeedProtocol SPI)
-├── mdp-euronext   Optiq MDG schema subset + codegen + OptiqProtocol (FeedProtocol SPI)
+├── mdp-client     consumer side, no feed code: books, dispatch, RecoveringBookStream
+├── mdp-cme        CME MDP 3.0 schema subset + codegen + CmeMdp3Protocol (PacketFeedProtocol)
+├── mdp-euronext   Optiq MDG schema subset + codegen + OptiqProtocol (PacketFeedProtocol)
+├── mdp-crypto-core  WebSocket/REST building blocks for crypto venues: PriceBook, JSON scanner, rate budget
+├── mdp-binance    Binance spot depth sync + trades (FeedProtocol, see docs/DESIGN-API-CRYPTO.md §5)
 ├── mdp-otel       OpenTelemetry exporter that reads counters (in-process or sidecar)
 ├── mdp-app        launcher (all-in-one / gateway / normalizer / consumer / observer / recorder),
 │                  feed simulator with loss injection, latency benchmark
@@ -104,7 +107,7 @@ mdp/
 └── deploy/        docker-compose: otel-collector, prometheus (+ alert rules), grafana (+ dashboards)
 ```
 
-Dependency direction: `app → {cme, euronext, otel} → core → schema`. The core has no venue code and no OpenTelemetry dependency.
+Dependency direction: `app → {cme, euronext, binance → crypto-core, otel} → core → client → schema`. The core has no venue code and no OpenTelemetry dependency.
 
 ---
 
@@ -114,10 +117,15 @@ Dependency direction: `app → {cme, euronext, otel} → core → schema`. The c
 
 ```java
 public interface FeedProtocol {               // discovered with java.util.ServiceLoader
-    String name();                            // "cme-mdp3", "euronext-optiq"
+    String name();                            // "cme-mdp3", "euronext-optiq", "binance-spot"
     int venueId();
-    PacketHeaderReader packetHeader();        // stateless: headerLength, sequence, sendingTime, isHeartbeat
-    FeedDecoder newDecoder(DecoderContext ctx);
+    FeedChannel newChannel(ChannelContext ctx); // the protocol builds its own channel; polled by FeedHandlerAgent
+}
+
+public abstract class PacketFeedProtocol implements FeedProtocol {   // sequenced UDP venues (CME, Optiq)
+    public abstract PacketHeaderReader packetHeader(); // stateless: headerLength, sequence, sendingTime, isHeartbeat
+    public abstract FeedDecoder newDecoder(DecoderContext ctx);
+    // newChannel builds A/B line sources, arbitration and snapshot-line activation from config
 }
 
 public interface FeedDecoder extends SequencedPacketHandler {
@@ -132,9 +140,11 @@ public interface FeedDecoder extends SequencedPacketHandler {
 
 `DecoderContext` gives the decoder its `NormalizedSink`, a `RecoveryControl`, channel id, clocks, metrics and config.
 
-**Adding a venue** (for example Nasdaq ITCH-over-SBE, B3 UMDF, ICE iMpact) means:
+The protocol was split this way for crypto venues (docs/DESIGN-API-CRYPTO.md §5.1): TCP sessions with REST snapshots and per-symbol sequences do not fit packet arbitration, so a session venue such as `binance-spot` implements `FeedProtocol` directly and builds its channel from `mdp-crypto-core`. Both kinds write the same normalized schema.
+
+**Adding a packet venue** (for example Nasdaq ITCH-over-SBE, B3 UMDF, ICE iMpact) means:
 1. Create module `mdp-<venue>` with the venue SBE XML in `src/main/sbe/`. The shared build convention generates codecs.
-2. Implement `PacketHeaderReader`, `FeedDecoder` and `FeedProtocol`.
+2. Implement `PacketHeaderReader` and `FeedDecoder`, and extend `PacketFeedProtocol`.
 3. Register it in `META-INF/services/io.mdp.core.api.FeedProtocol`.
 4. Select it with `mdp.protocol=<name>`.
 
