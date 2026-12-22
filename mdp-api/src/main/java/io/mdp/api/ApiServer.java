@@ -168,6 +168,9 @@ public final class ApiServer implements AutoCloseable
                         .addLast(new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig.newBuilder()
                             .websocketPath(PATH)
                             .maxFramePayloadLength(MAX_REQUEST_BYTES)
+                            // By default close() first sends a close frame and waits for it to go out, which
+                            // for a stuck client is never. We send our own where the client should get one.
+                            .sendCloseFrame(null)
                             .build()))
                         .addLast(new WebSocketFrameAggregator(MAX_REQUEST_BYTES))
                         .addLast(new ClientHandler(shard, entitlements));

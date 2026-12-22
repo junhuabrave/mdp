@@ -205,7 +205,9 @@ public final class ApiClient implements WebSocket.Listener, AutoCloseable
 
     public void onError(final WebSocket webSocket, final Throwable error)
     {
-        if (error instanceof IOException)
+        // The JDK can report a connection cut while messages are unread as an InternalError. Anything else comes
+        // from our own message handler and is a bug to surface.
+        if (error instanceof IOException || error instanceof InternalError)
         {
             closed.complete(1006);
         }

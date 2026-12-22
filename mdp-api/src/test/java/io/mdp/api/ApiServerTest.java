@@ -361,6 +361,8 @@ class ApiServerTest
                 feed.trade(1, 10_000, 1, n);
                 LockSupport.parkNanos(20_000);
             }
+            // while it is still not reading: its connection and backlog must not stay until it does
+            await("connection released", () -> counter("mdp.api.clients") == 1);
             stuck.api.resumeReading();
             assertEquals(1006, stuck.api.closed().get(10, TimeUnit.SECONDS), "cut off without a close frame");
             feed.update(1, Side.BUY, UpdateAction.CHANGE, 1, 9_975, 5, true);
