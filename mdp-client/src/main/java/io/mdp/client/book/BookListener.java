@@ -1,6 +1,7 @@
 package io.mdp.client.book;
 
 import io.mdp.sbe.FeedEventDecoder;
+import io.mdp.sbe.InstrumentStatusDecoder;
 import io.mdp.sbe.TradeDecoder;
 
 /**
@@ -29,6 +30,10 @@ public interface BookListener
     }
 
     default void onFeedEvent(final FeedEventDecoder event)
+    {
+    }
+
+    default void onInstrumentStatus(final InstrumentStatusDecoder status)
     {
     }
 }

@@ -13,6 +13,8 @@ import io.mdp.core.metrics.MetricsRegistry;
 import io.mdp.core.sink.NormalizedSink;
 import io.mdp.sbe.BookType;
 import io.mdp.sbe.BookUpdateEncoder;
+import io.mdp.sbe.FeedEventDecoder;
+import io.mdp.sbe.FeedEventType;
 import io.mdp.sbe.Side;
 import io.mdp.sbe.UpdateAction;
 import org.agrona.collections.LongArrayList;
@@ -23,11 +25,16 @@ import org.agrona.concurrent.status.AtomicCounter;
 /**
  * Publishes the normalized snapshot loop: a full image of every book, cycling, on its own stream.
  * <p>
- * It subscribes to the normalizer's own incremental stream (in-process, tethered, so it never misses
- * a message) and rebuilds books from it, off the normalizer's thread. Each image is written in one
+ * It subscribes to the normalizer's own incremental stream (in-process and tethered, so it gets everything
+ * that was published) and rebuilds books from it, off the normalizer's thread. Each image is written in one
  * {@link #doWork()} without polling in between, so it reflects exactly the incremental stream up to
  * {@code incrementalSeq}. Consumers that join late or lose messages recover from these images without
  * any request to the feed (design: docs/DESIGN-API-CRYPTO.md §3).
+ * <p>
+ * A hole in the stream means the normalizer dropped a message under back-pressure. One of these books is then
+ * wrong, but the sequence number does not say which. The normalizer follows a drop with {@code BOOK_STALE} for
+ * the books concerned and publishes them afresh, so images stop at the hole and resume at that event: the
+ * books it names are stale in the images until they have been rebuilt, and the others were never affected.
  */
 public final class SnapshotPublisherAgent implements Agent
 {
@@ -50,7 +57,8 @@ public final class SnapshotPublisherAgent implements Agent
     private final AtomicCounter gaps;
 
     private long lastIncrementalSeq;
-    private boolean broken;
+    /** A message was lost and the normalizer has not said yet which books that concerns. */
+    private boolean suspended;
     private int cycleIndex = -1;
     private long nextCycleNs;
 
@@ -70,7 +78,16 @@ public final class SnapshotPublisherAgent implements Agent
         this.intervalNs = TimeUnit.MILLISECONDS.toNanos(intervalMillis);
         this.imagesPerWork = imagesPerWork;
         this.clock = clock;
-        this.books = new BookManager(depth, new BookListener() { });
+        this.books = new BookManager(depth, new BookListener()
+        {
+            public void onFeedEvent(final FeedEventDecoder event)
+            {
+                if (suspended && event.eventType() == FeedEventType.BOOK_STALE)
+                {
+                    suspended = false;
+                }
+            }
+        });
         this.dispatcher = new NormalizedDispatcher(books);
         this.handler = (buffer, offset, length, header) -> onIncremental(buffer, offset, length);
         this.images = metrics.counter("mdp.snapshot.images", "venue", String.valueOf(venueId));
@@ -81,7 +98,7 @@ public final class SnapshotPublisherAgent implements Agent
     public int doWork()
     {
         int work = incremental.poll(handler, 256);
-        if (broken)
+        if (suspended)
         {
             return work;
         }
@@ -119,15 +136,13 @@ public final class SnapshotPublisherAgent implements Agent
         {
             return;
         }
-        if (lastIncrementalSeq != 0 && seq != lastIncrementalSeq + 1 && !broken)
+        if (lastIncrementalSeq != 0 && seq != lastIncrementalSeq + 1)
         {
-            // Tethered in-process subscription: this should not happen. Without a source of truth the
-            // publisher cannot repair its books, so it stops publishing rather than serve wrong images.
-            broken = true;
+            suspended = true;
             cycleIndex = -1;
             MetricsRegistry.increment(gaps);
-            LOG.log(System.Logger.Level.ERROR, "snapshot publisher lost incremental messages (expected " +
-                (lastIncrementalSeq + 1) + ", got " + seq + "); images stopped until restart");
+            LOG.log(System.Logger.Level.WARNING, "normalizer dropped messages (expected " +
+                (lastIncrementalSeq + 1) + ", got " + seq + "); images suspended until it reports the affected books");
         }
         lastIncrementalSeq = seq;
         dispatcher.onMessage(buffer, offset, length);

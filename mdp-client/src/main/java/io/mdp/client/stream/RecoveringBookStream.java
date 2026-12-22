@@ -124,7 +124,7 @@ public final class RecoveringBookStream
         if (!started)
         {
             started = true;
-            firstSeq = seq;
+            firstSeq = firstSeq == 0 ? seq : firstSeq;
             coverageStartSeq = seq;
         }
         else if (seq != lastSeq + 1)
@@ -218,6 +218,21 @@ public final class RecoveringBookStream
             default ->
             {
             }
+        }
+    }
+
+    /**
+     * The publisher is gone (its Aeron image closed): nothing can be said about the books until a publisher
+     * is back, so every book becomes stale and must sync again. Without this, books would keep looking live
+     * after the feed process died. The next incremental message starts a new coverage window, whether it
+     * comes from the same publisher session or a new one.
+     */
+    public void onDisconnected()
+    {
+        if (started)
+        {
+            unsyncAll();
+            started = false;
         }
     }
 
@@ -416,6 +431,12 @@ public final class RecoveringBookStream
     private void onStreamGap(final long seq)
     {
         gaps++;
+        unsyncAll();
+        coverageStartSeq = seq;
+    }
+
+    private void unsyncAll()
+    {
         imageActive = false;
         imageBook = null;
         for (final long key : synced)
@@ -426,7 +447,6 @@ public final class RecoveringBookStream
         books.markAllStale();
         buffer.reset(initialBufferBytes);
         buffering = true;
-        coverageStartSeq = seq;
     }
 
     private void bufferMessage(final DirectBuffer msg, final int offset, final int length, final long seq)

@@ -8,10 +8,11 @@ Java 21 feed handler for exchange and crypto market data: **CME MDP 3.0**, **Eur
 - **A/B line arbitration**: first arrival wins, a reorder buffer holds early packets, gaps are declared after a timeout, and sequence resets are handled with epochs.
 - **Data resilience**: per-instrument (CME RptSeq) and channel-level gap detection, snapshot recovery, and explicit `BOOK_STALE` / `RECOVERY_COMPLETE` events downstream.
 - **One codebase, two deployment shapes**: all-in-one JVM, or split gateway → normalizer → consumers over Aeron.
+- **A separate market data API**: one client session across CME and crypto, which can be restarted or killed without the feeds noticing.
 - **Pluggable venues** through a `FeedProtocol` SPI, for both multicast packet feeds (CME, Optiq) and WebSocket/REST sessions (Binance: per-symbol snapshot-plus-diff sync, checked against live Binance books).
 
 Architecture, the resilience model and the review log are in [DESIGN.md](DESIGN.md).
-The serving layer (subscription API, entitlements, history) and crypto venues are designed in [docs/DESIGN-API-CRYPTO.md](docs/DESIGN-API-CRYPTO.md).
+The serving layer (subscription API and entitlements, with history to come) and crypto venues are designed in [docs/DESIGN-API-CRYPTO.md](docs/DESIGN-API-CRYPTO.md).
 
 ```
  UDP A ─┐                                    ┌─ ring buffer ─▶ BookManager ─▶ your listener     (all-in-one)
@@ -32,6 +33,7 @@ The serving layer (subscription API, entitlements, history) and crypto venues ar
 | `mdp-euronext` | Optiq MDG schema subset, `OptiqFeedDecoder` (snapshot and buffered-replay recovery), `OptiqPacketWriter` |
 | `mdp-crypto-core` | Crypto venue building blocks: `PriceBook` (full depth, emits CME-style top-N levels), allocation-free JSON and decimal parsing, Netty `WsConnection`, REST `SnapshotFetcher`, per-IP `WeightBudget` |
 | `mdp-binance` | `BinanceChannel`: depth diffs and trades over one WebSocket, REST snapshots, per-symbol sync and resync; `FakeBinanceVenue` test fixture |
+| `mdp-api` | Market data API over WebSocket: snapshot-then-updates per client, conflation of slow clients, entitlements. Its own process and launcher; the build fails if it and the feed depend on each other |
 | `mdp-otel` | `OtelCountersExporter`: counters, gauges and latency percentiles over OTLP, plus JVM runtime metrics |
 | `mdp-app` | Launcher for every role, `FeedSimulator` (loss injection), `LatencyBenchmark` |
 | `config/` | Example properties for each role |
@@ -42,8 +44,8 @@ The serving layer (subscription API, entitlements, history) and crypto venues ar
 Requires JDK 21.
 
 ```bash
-./gradlew build                      # SBE codegen, compile, 53 tests (incl. end-to-end UDP, capture replay, late-joining consumer, fake Binance venue)
-./gradlew :mdp-app:installDist       # launcher at mdp-app/build/install/mdp-app/bin/mdp-app
+./gradlew build                      # SBE codegen, compile, 73 tests (incl. end-to-end UDP, capture replay, late-joining consumer, fake Binance venue, API restart)
+./gradlew installDist                # launchers: mdp-app/build/install/mdp-app/bin/mdp-app and the API's, mdp-api/build/install/mdp-api/bin/mdp-api
 ```
 
 ### 1. Observability stack
@@ -134,7 +136,48 @@ To check the books against Binance itself (each checkpoint fetches a fresh `GET 
 ./gradlew :mdp-binance:test --tests '*BinanceLiveCheck*' -Dmdp.live=true -Dmdp.live.seconds=60
 ```
 
-### 6. Benchmark
+### 6. Market data API
+
+The API is a separate process that reads the normalized streams of any number of feeds. With the split deployment of step 3 running, start a Binance feed next to it, then the API:
+
+```bash
+mdp-app/build/install/mdp-app/bin/mdp-app config/normalizer-binance.properties
+```
+
+```bash
+mdp-api/build/install/mdp-api/bin/mdp-api config/api.properties
+```
+
+The demo client holds a CME future and a crypto pair in one session (the entitlement file defines this demo token):
+
+```bash
+MDP_API_TOKEN=demo-token mdp-api/build/install/mdp-api/bin/mdp-api client ws://127.0.0.1:8090/v1/stream ESZ6@CME BTCUSDT@BINANCE
+```
+
+Kill and restart the API and the feeds carry on; kill a feed and its books turn stale at the client until it is back. `ESZ6@CME` here is a label for the simulator's instrument 1. It turns stale for a moment a few times a second, because the example simulator loses packets on both lines on purpose (`-Dsim.loss.a=0 -Dsim.loss.b=0 -Dsim.loss.both=0` stops that). At Aeron's default term length each stream takes about 200 MB of disk, so this demo needs roughly 2 GB free; add `?term-length=16m` to the `aeron:ipc` output channels to use a quarter of that.
+
+**Protocol** (`ws://host:port/v1/stream`, JSON text frames). The client sends:
+
+```json
+{"op":"auth","token":"..."}
+{"op":"subscribe","id":1,"symbols":["ESZ6@CME","BTCUSDT@BINANCE"],"channels":["book","bbo","trades"]}
+{"op":"unsubscribe","symbols":["ESZ6@CME"]}
+```
+
+| Server message | Meaning |
+|---|---|
+| `snapshot` | Replace the book with these `bids` and `asks`, each `[price, size, orders]`. Can come at any time |
+| `update` | Set the size at these prices; size `"0"` removes the price. `bookSeq` is the previous one plus 1; if not, subscribe again for a fresh snapshot |
+| `bbo` | Best bid and ask, sent when they change |
+| `trade` | One trade. `trades_dropped` says how many a slow client missed |
+| `status` | `state` is `live` or `stale` (with a `reason`), `trading` is the venue's trading status. Do not use a stale book |
+| `subscribed`, `unsubscribed`, `error` | Answers to requests, with the request's `id` |
+
+Prices, sizes and nanosecond times are strings, because JSON numbers lose precision in many clients. `orders` is 0 where the venue does not publish it.
+
+A client that cannot keep up gets current snapshots instead of a backlog, and is disconnected if it makes no progress for 10 s. Entitlements (`config/api-entitlements.properties`) are per user, venue, product class and data type, and hold only hashes of tokens (`MDP_API_TOKEN=... mdp-api hash`). Put a TLS-terminating proxy in front before exposing it beyond localhost.
+
+### 7. Benchmark
 
 ```bash
 mdp-app/build/install/mdp-app/bin/mdp-app benchmark --rate 100000 --seconds 10 --warmup 5

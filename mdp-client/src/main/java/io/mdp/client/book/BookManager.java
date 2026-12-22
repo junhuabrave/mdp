@@ -6,6 +6,7 @@ import io.mdp.client.consumer.MarketDataListener;
 import io.mdp.sbe.BookType;
 import io.mdp.sbe.BookUpdateDecoder;
 import io.mdp.sbe.FeedEventDecoder;
+import io.mdp.sbe.InstrumentStatusDecoder;
 import io.mdp.sbe.TradeDecoder;
 import org.agrona.collections.IntHashSet;
 import org.agrona.collections.Long2ObjectHashMap;
@@ -157,6 +158,11 @@ public final class BookManager implements MarketDataListener
     public void onTrade(final TradeDecoder trade)
     {
         listener.onTrade(trade);
+    }
+
+    public void onInstrumentStatus(final InstrumentStatusDecoder status)
+    {
+        listener.onInstrumentStatus(status);
     }
 
     public void onFeedEvent(final FeedEventDecoder event)

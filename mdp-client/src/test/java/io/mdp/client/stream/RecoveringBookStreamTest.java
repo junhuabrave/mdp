@@ -333,4 +333,28 @@ class RecoveringBookStreamTest
         deliver(stream, feed.event(FeedEventType.RECOVERY_COMPLETE, Y));
         assertFalse(stream.books().book(Y).isStale());
     }
+
+    @Test
+    void disconnectMakesBooksStaleUntilThePublisherIsBack()
+    {
+        final Feed feed = warmFeed();
+        final RecoveringBookStream stream = newStream();
+        deliver(stream, feed.update(X, Side.BUY, UpdateAction.CHANGE, 1, 1000, 6));
+        deliverImage(stream, feed.image(X));
+        assertFalse(stream.books().book(X).isStale());
+
+        stream.onDisconnected();
+        assertTrue(stream.books().book(X).isStale());
+        assertTrue(stream.isRecovering());
+        deliverImage(stream, feed.image(X));
+        assertTrue(stream.books().book(X).isStale(), "no image counts before the incremental stream is back");
+
+        // back with the next sequence number, so there is no gap to notice
+        deliver(stream, feed.update(X, Side.BUY, UpdateAction.CHANGE, 1, 1000, 7));
+        assertEquals(0, stream.gaps());
+        assertTrue(stream.books().book(X).isStale());
+        deliverImage(stream, feed.image(X));
+        assertFalse(stream.books().book(X).isStale());
+        assertSameBook(feed.truthX, stream.books().book(X));
+    }
 }

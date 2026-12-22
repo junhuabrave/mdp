@@ -31,7 +31,13 @@ public final class AeronSink extends AbstractNormalizedSink
 
     protected boolean tryClaim(final int templateId, final int length)
     {
-        final long result = publication.tryClaim(length, bufferClaim);
+        long result = publication.tryClaim(length, bufferClaim);
+        if (result == ExclusivePublication.ADMIN_ACTION)
+        {
+            // Not back-pressure: the term was full, the call moved to the next one, and a retry succeeds.
+            // Treating it as a drop would lose one message in every term.
+            result = publication.tryClaim(length, bufferClaim);
+        }
         if (result > 0)
         {
             return true;

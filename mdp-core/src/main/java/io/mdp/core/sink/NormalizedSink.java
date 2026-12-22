@@ -38,7 +38,12 @@ public interface NormalizedSink
 
     void commit();
 
-    /** True if any claim failed since the last call; resets the flag. */
+    /**
+     * True if any claim failed since the last call; resets the flag. Whoever decodes into the sink must check
+     * this after each packet or frame and publish {@code BOOK_STALE} for the books that may have lost
+     * something, even if they were stale already: the snapshot publisher waits for that event to learn which
+     * books a hole in the stream belongs to.
+     */
     boolean pollDropped();
 
     /** Flag bits for the {@code flags} field of normalized messages. */

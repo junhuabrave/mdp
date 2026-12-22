@@ -4,8 +4,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import io.aeron.Aeron;
+import io.aeron.ChannelUri;
+import io.aeron.CommonContext;
 import io.aeron.ExclusivePublication;
 import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
@@ -62,6 +65,7 @@ import org.agrona.concurrent.ringbuffer.RingBufferDescriptor;
 public final class FeedHandlerApp implements AutoCloseable
 {
     private static final System.Logger LOG = System.getLogger("mdp");
+    private static final long UNTETHERED_TIMEOUT_MS = 100;
 
     private final MdpConfig config;
     private final List<AutoCloseable> closeables = new ArrayList<>();
@@ -214,7 +218,7 @@ public final class FeedHandlerApp implements AutoCloseable
         connectAeron();
         initMetrics();
         final FeedProtocol protocol = FeedProtocol.load(config.protocol());
-        final String outputChannel = config.get("mdp.output.aeron.channel", "aeron:ipc");
+        final String outputChannel = isolated(config.get("mdp.output.aeron.channel", "aeron:ipc"));
         final int outputStreamId = config.getInt("mdp.output.aeron.streamId", 1001);
         final ExclusivePublication output = aeron.addExclusivePublication(outputChannel, outputStreamId);
         closeables.add(output);
@@ -235,6 +239,31 @@ public final class FeedHandlerApp implements AutoCloseable
     }
 
     /**
+     * Makes {@code tether=false} subscribers harmless to this publisher. Aeron gives up on one that is stuck
+     * (or was killed) only after a window timeout plus a linger timeout, 5 s each by default, and until then
+     * its position holds the publisher back. Once it is three quarters of a window behind, only the last
+     * quarter is left to live on, so the default stalls any feed above 1/40 of a window per second (0.8 MB/s
+     * with 64 MB terms). With these timeouts, and the driver's timer at the same interval, that becomes about
+     * half a window per second. Settings already in the channel are kept.
+     */
+    static String isolated(final String channel)
+    {
+        final ChannelUri uri = ChannelUri.parse(channel);
+        if (uri.isIpc())
+        {
+            for (final String timeout : new String[]{
+                CommonContext.UNTETHERED_WINDOW_LIMIT_TIMEOUT_PARAM_NAME, CommonContext.UNTETHERED_LINGER_TIMEOUT_PARAM_NAME })
+            {
+                if (!uri.containsKey(timeout))
+                {
+                    uri.put(timeout, UNTETHERED_TIMEOUT_MS + "ms");
+                }
+            }
+        }
+        return uri.toString();
+    }
+
+    /**
      * Normalized snapshot loop (design: docs/DESIGN-API-CRYPTO.md §3): rebuilds books from this
      * normalizer's output on its own thread and publishes full images on a separate stream, so
      * consumers can join late or recover without asking the feed.
@@ -245,7 +274,7 @@ public final class FeedHandlerApp implements AutoCloseable
         final var input = aeron.addSubscription(outputChannel, outputStreamId);
         closeables.add(input);
         final ExclusivePublication snapshotOut = aeron.addExclusivePublication(
-            config.get("mdp.output.snapshot.channel", outputChannel),
+            isolated(config.get("mdp.output.snapshot.channel", outputChannel)),
             config.getInt("mdp.output.snapshot.streamId", outputStreamId + 1));
         closeables.add(snapshotOut);
         final NormalizedSink snapshotSink = new AeronSink(snapshotOut, BackPressurePolicy.DROP_AND_MARK_STALE, metrics,
@@ -373,7 +402,9 @@ public final class FeedHandlerApp implements AutoCloseable
             .dirDeleteOnStart(true)
             .dirDeleteOnShutdown(true)
             .termBufferSparseFile(false)
-            .spiesSimulateConnection(true);
+            .spiesSimulateConnection(true)
+            // how often stuck untethered subscribers are looked for: see isolated()
+            .timerIntervalNs(TimeUnit.MILLISECONDS.toNanos(UNTETHERED_TIMEOUT_MS));
         final String dir = config.get("mdp.aeron.dir");
         if (null != dir)
         {

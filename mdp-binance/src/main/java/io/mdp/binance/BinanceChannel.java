@@ -142,6 +142,9 @@ public final class BinanceChannel implements FeedChannel
     private long requestSeq;
     private Symbol current;
     private boolean replayFailed;
+    /** Symbol of the record being handled, to know whom a dropped message belonged to. */
+    private Symbol touched;
+    private boolean staleNoticeLost;
 
     public BinanceChannel(final ChannelContext ctx, final int venueId, final WeightBudget budget)
     {
@@ -251,6 +254,10 @@ public final class BinanceChannel implements FeedChannel
             onClosed();
         }
         work += fetcher.poll(snapshotHandler, 2);
+        if (staleNoticeLost)
+        {
+            checkSinkDrop();
+        }
         if (connected)
         {
             work += scheduler.poll(nowNs, issuer);
@@ -355,6 +362,7 @@ public final class BinanceChannel implements FeedChannel
                 frameSeq++;
                 final long receiveTimeNs = buffer.getLong(index);
                 final int start = Json.skipWhitespace(buffer, index + WsConnection.FRAME_HEADER, index + length);
+                touched = null;
                 onFrame(buffer, start, index + length, receiveTimeNs);
             }
             case WsConnection.MSG_OPEN -> onOpen();
@@ -363,6 +371,39 @@ public final class BinanceChannel implements FeedChannel
             {
             }
         }
+        checkSinkDrop();
+    }
+
+    /**
+     * Output lost to back-pressure leaves downstream books wrong, so the symbol concerned goes stale and starts
+     * over, or all of them if it is not known which (see {@link NormalizedSink#pollDropped()}).
+     */
+    private void checkSinkDrop()
+    {
+        if (!sink.pollDropped() && !staleNoticeLost)
+        {
+            return;
+        }
+        final Symbol s = staleNoticeLost ? null : touched;
+        LOG.log(System.Logger.Level.WARNING, "channel " + channelId + ": output dropped under back-pressure, resyncing " +
+            (null == s ? "every symbol" : s.name));
+        if (null == s)
+        {
+            FeedEvents.emit(sink, venueId, channelId, FeedEventType.BOOK_STALE, 0, 0, 0, clock.nanoTime());
+            for (final Symbol each : symbols)
+            {
+                resync(each, 0, 0);
+            }
+        }
+        else
+        {
+            if (s.state != State.LIVE) // resync announces it only for a live symbol
+            {
+                FeedEvents.emit(sink, venueId, channelId, FeedEventType.BOOK_STALE, s.instrumentId, 0, 0, clock.nanoTime());
+            }
+            resync(s, 0, 0);
+        }
+        staleNoticeLost = sink.pollDropped();
     }
 
     private void onOpen()
@@ -440,6 +481,7 @@ public final class BinanceChannel implements FeedChannel
         {
             return;
         }
+        touched = s;
         depthEvents.increment();
         if (null != depthTap)
         {
@@ -556,6 +598,7 @@ public final class BinanceChannel implements FeedChannel
         {
             return;
         }
+        touched = s;
         final long tradeId = Json.parseLong(b, Json.valueOf(b, data, end, TRADE_ID), end);
         final long price = Decimals.parseQuoted(b, Json.valueOf(b, data, end, PRICE), end, s.priceExponent);
         final long size = Decimals.parseQuoted(b, Json.valueOf(b, data, end, QUANTITY), end, s.sizeExponent);
@@ -606,6 +649,13 @@ public final class BinanceChannel implements FeedChannel
     }
 
     private void onSnapshotRecord(final int status, final MutableDirectBuffer b, final int index, final int length)
+    {
+        touched = symbols[b.getInt(index + SnapshotFetcher.TAG_OFFSET)];
+        applySnapshot(status, b, index, length);
+        checkSinkDrop();
+    }
+
+    private void applySnapshot(final int status, final MutableDirectBuffer b, final int index, final int length)
     {
         scheduler.onComplete();
         budget.onResponse(status, b.getInt(index + SnapshotFetcher.USED_WEIGHT_OFFSET),

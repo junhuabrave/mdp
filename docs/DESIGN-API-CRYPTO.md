@@ -1,6 +1,6 @@
 # MDP Serving Layer and Crypto Feeds
 
-Status: **v1.2**, after three review rounds (§9). Steps 1 and 2 of the delivery plan (§8) are implemented; findings from implementing them are in §11 and §12.
+Status: **v1.3**, after three review rounds (§9). Steps 1 to 3 of the delivery plan (§8) are implemented; findings from implementing them are in §11, §12 and §13.
 Companion to [DESIGN.md](../DESIGN.md), which covers ingestion (CME MDP 3.0, Euronext Optiq).
 
 This document answers two questions:
@@ -89,7 +89,7 @@ Crypto `instrumentId`: assigned by the crypto normalizer from a persisted symbol
 
 ### 3.4 Neither side can slow the other (R1-2)
 
-- **Slow API, feed unaffected.** A *tethered* Aeron IPC subscriber limits the publisher once the subscriber is a term-window behind, so a slow API would back-pressure the normalizer. API subscriptions therefore use `tether=false` (IPC) or UDP multicast with Aeron's default max-rate flow control. A consumer that falls too far behind is dropped by Aeron, sees a `streamSeq` gap on rejoin, and recovers from the snapshot loop. The feed never waits.
+- **Slow API, feed unaffected.** A *tethered* Aeron IPC subscriber limits the publisher once the subscriber is a term-window behind, so a slow API would back-pressure the normalizer. API subscriptions therefore use `tether=false` (IPC) or UDP multicast with Aeron's default max-rate flow control. A consumer that falls too far behind is dropped by Aeron, sees a `streamSeq` gap on rejoin, and recovers from the snapshot loop. The feed never waits. `tether=false` is not enough on its own: Aeron's default timeouts still let a dead subscriber hold the publisher back for up to 10 s, so the feed sets shorter ones on its output (§13, I-19).
 - **Slow feed, API unaffected.** The API serves whatever state it has. Feed silence or staleness reaches clients as status (§4.3), and the API never blocks on the feed.
 
 ### 3.5 Code dependencies (enforced)
@@ -444,3 +444,37 @@ Not done in step 2, still open:
 - A latency profile for the crypto path (frame receive to listener). The WAN dominates it (§5.6).
 - Symbol lookup is a linear scan per message. Fine for tens of symbols per connection; needs a hash for hundreds.
 
+---
+
+## 13. Implementation findings (step 3)
+
+Step 3 is implemented: `mdp-api`, one shard, JSON over WebSocket, snapshot-then-updates, conflation, and static instrument and entitlement files. The protocol is described in the README.
+
+Acceptance:
+- **In CI:** `ApiDeploymentTest` runs a CME normalizer (simulated UDP feed) and a Binance normalizer (fake venue) with the shipped instrument and entitlement files. One client session holds `ESZ6@CME` and `BTCUSDT@BINANCE`. The API is stopped and started again while both venues are busy. Independent consumers of both streams see 0 gaps, the Binance session is not reconnected, and the client's final books equal theirs.
+- **As separate processes:** the same with live Binance data, using `kill -9` on the API and then on the Binance normalizer. This found I-17 to I-19, which no test had.
+- **Build rule:** `checkDecoupling` (part of `check`) fails if `mdp-api` or `mdp-client` resolves any feed module, directly or not, or if a feed module resolves `mdp-api`. It was checked by breaking it in both directions.
+
+How it differs from §4:
+- **Updates are keyed by price, not by level.** The API compares the book at the end of each event with what it last published and sends the prices whose size changed (`0` removes one). An insert at the top is one or two changes instead of ten, and clients need no level arithmetic.
+- **Snapshots come from the last published state,** not from the working book, which may be in the middle of an event when a client subscribes.
+- **A stale book is not updated.** Clients keep the last good book, marked stale, and get a fresh snapshot when it is live again.
+- **The client queue is Netty's outbound buffer,** bounded by bytes. What is already queued is still delivered; after that the client is owed current state instead of a backlog. The disconnect timer measures time without any progress, so a client that is slow but moving stays connected and conflated.
+
+| Id | Finding | Resolution |
+|---|---|---|
+| I-16 | CME sets end-of-event on the last change of the event only, which can be for another instrument. Publishing a book on its own flag would leave the event's other books unpublished | Changed books are collected per channel and all published at the flag, or after 10 ms of quiet if it never comes |
+| I-17 | **Every feed lost one message per Aeron term.** When a term is full, `tryClaim` returns `ADMIN_ACTION`, which means "try again". `AeronSink` and the gateway relay counted it as back-pressure and dropped the message: one per 64 MB, which took 21 s at 20k packets/s. Tests were too short to reach it | Retry once. `SnapshotPublisherAgentTest` crosses more than ten 64 KB terms and fails without the fix |
+| I-18 | **One lost message stopped the snapshot loop for good** (I-9 chose this), so from then on no consumer could recover. Also, Binance never checked for dropped output, and Optiq did not announce a drop that happened during recovery | The normalizer always follows a drop with `BOOK_STALE` for the books concerned and rebuilds them, so the publisher suspends images at the hole and resumes at that event. Binance resyncs the symbol concerned |
+| I-19 | **`tether=false` did not isolate the feed.** Aeron drops a stuck or killed subscriber after a window timeout plus a linger timeout, 5 s each, and until then it can hold the publisher back. With 64 MB terms that stalls any feed above about 0.8 MB/s | The launcher sets both timeouts to 100 ms on the normalizer's IPC output and runs its media driver's timer at 100 ms. `StreamIsolationTest` shows the default failing and the fix holding |
+| I-20 | A feed that dies was invisible: its books went on looking live | When the stream's publisher is gone, all its books go stale with reason `feed_disconnected`. After `kill -9` this takes about 10 s, Aeron's client liveness timeout; a clean stop is immediate |
+| I-21 | Reading the snapshot stream only while recovering (R3-3) hides quiet instruments after a restart, and gets the untethered subscription evicted just when it is needed | The API always reads it and skips images of synced books. On one host this costs little; for thousands of instruments over a network it should be revisited |
+| I-22 | If the media driver dies, the API would go on serving frozen books | It disconnects its clients and exits, for its supervisor to restart |
+
+Not done in step 3, still open:
+- More than one shard, SBE and gRPC encodings, delayed data, and entitlement changes while running (the files are read at startup).
+- TLS: the server listens on localhost by default and expects a TLS-terminating proxy in front of it.
+- Latency metrics (feed to API, API to client). Every message carries `receiveTimeNs`, so clients can measure it. Counters for clients, subscriptions, conflation, drops, denials, gaps and disconnects are exported by the existing observer, but there is no dashboard for them yet.
+- Symbols come from a static file; the `refdata` loop does not exist yet.
+- Trading status is unknown to an API instance until the next change, because snapshot images do not carry it. CME status for a whole product group is not applied.
+- A feed that is connected but has sent nothing since the API started shows as stale (`awaiting_data`) until its first message.

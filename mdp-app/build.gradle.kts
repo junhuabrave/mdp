@@ -9,6 +9,7 @@ dependencies {
     implementation("io.aeron:aeron-driver:$aeronVersion")
     implementation("io.aeron:aeron-archive:$aeronVersion")
     testImplementation(testFixtures(project(":mdp-binance")))
+    testImplementation(project(":mdp-api")) // end-to-end tests only: checkDecoupling keeps it out of the feed itself
 }
 val hotPathJvmArgs = listOf(
     "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",

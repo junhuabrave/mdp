@@ -1,6 +1,11 @@
 // Shared build conventions for all modules.
 // Any module with src/main/sbe/*.xml gets an SBE code generation task wired into compileJava.
 
+import org.gradle.api.artifacts.component.ComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedComponentResult
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
+
 val sbeVersion: String by project
 val junitVersion: String by project
 
@@ -61,4 +66,40 @@ subprojects {
             options.compilerArgs.add("-Xlint:-cast,-fallthrough")
         }
     }
+}
+
+// The feed and the API share only the wire contract (docs/DESIGN-API-CRYPTO.md §3.5). These rules look at
+// everything a module resolves, direct or not, and are part of `check`:
+//  - the serving side may use only the modules listed here;
+//  - no feed module may use the API.
+val servingSide = mapOf(
+    ":mdp-client" to setOf(":mdp-schema"),
+    ":mdp-api" to setOf(":mdp-client", ":mdp-schema"),
+)
+subprojects {
+    val self = path
+    val allowed = servingSide[self]
+    val classpaths = listOf("compileClasspath", "runtimeClasspath").map { configurations.named(it) }
+    val checkDecoupling = tasks.register("checkDecoupling") {
+        group = "verification"
+        description = "Fails if the feed and the API depend on each other's code"
+        val roots = classpaths.map { c -> c.flatMap { it.incoming.resolutionResult.rootComponent } }
+        doLast {
+            val used = sortedSetOf<String>()
+            val seen = mutableSetOf<ComponentIdentifier>()
+            fun visit(component: ResolvedComponentResult) {
+                if (!seen.add(component.id)) return
+                (component.id as? ProjectComponentIdentifier)?.let { used.add(it.projectPath) }
+                component.dependencies.filterIsInstance<ResolvedDependencyResult>().forEach { visit(it.selected) }
+            }
+            roots.forEach { seen.clear(); visit(it.get()) }
+            used.remove(self)
+            val forbidden = if (allowed != null) used - allowed else used.filter { it == ":mdp-api" }
+            if (forbidden.isNotEmpty()) {
+                throw GradleException("$self must not depend on $forbidden: the feed and the API share only the " +
+                    "normalized stream (docs/DESIGN-API-CRYPTO.md §3.5)")
+            }
+        }
+    }
+    tasks.named("check") { dependsOn(checkDecoupling) }
 }

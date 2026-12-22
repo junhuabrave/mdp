@@ -158,6 +158,7 @@ public final class OptiqFeedDecoder implements FeedDecoder
 
     public void onSinkDrop(final long timeNs)
     {
+        recoveryAnnounced = false; // announce again even if already recovering: see NormalizedSink.pollDropped
         enterRecovery(lastIncrementalSeq, timeNs);
     }
 

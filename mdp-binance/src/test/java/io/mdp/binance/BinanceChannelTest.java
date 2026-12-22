@@ -1,6 +1,7 @@
 package io.mdp.binance;
 
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -11,18 +12,22 @@ import java.util.function.BooleanSupplier;
 import io.mdp.client.book.BookListener;
 import io.mdp.client.book.BookManager;
 import io.mdp.client.book.PriceLevelBook;
-import io.mdp.client.consumer.MarketDataListener;
 import io.mdp.client.consumer.NormalizedDispatcher;
 import io.mdp.core.api.ChannelContext;
 import io.mdp.core.config.MdpConfig;
 import io.mdp.core.metrics.MetricsRegistry;
-import io.mdp.core.sink.DirectDispatchSink;
+import io.mdp.core.sink.AbstractNormalizedSink;
+import io.mdp.core.sink.BackPressurePolicy;
+import io.mdp.core.sink.NormalizedSink;
 import io.mdp.sbe.BookType;
+import io.mdp.sbe.BookUpdateEncoder;
 import io.mdp.sbe.FeedEventDecoder;
 import io.mdp.sbe.FeedEventType;
 import io.mdp.sbe.Side;
 import io.mdp.sbe.TradeDecoder;
+import org.agrona.MutableDirectBuffer;
 import org.agrona.concurrent.SystemEpochNanoClock;
+import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +53,7 @@ class BinanceChannelTest
     private FakeBinanceVenue venue;
     private BinanceChannel channel;
     private BookManager books;
+    private boolean dropNextBookUpdate;
 
     @AfterEach
     void tearDown()
@@ -99,8 +105,7 @@ class BinanceChannelTest
                 tradeIds.add(trade.tradeId());
             }
         });
-        final DirectDispatchSink sink = new DirectDispatchSink(
-            new NormalizedDispatcher(MarketDataListener.composite(books)), metrics, "test");
+        final NormalizedSink sink = new DroppingSink(new NormalizedDispatcher(books), metrics);
         channel = (BinanceChannel)new BinanceSpotProtocol().newChannel(
             new ChannelContext(1, sink, metrics, config, new SystemEpochNanoClock(), null));
     }
@@ -242,6 +247,67 @@ class BinanceChannelTest
             venue.update("BNBUSDT", new long[][]{ { level[0], 0 } }, new long[0][]);
         }
         pump(() -> channel.coverageResyncs() == 1, "coverage resync");
+        pumpWhilePublishing(() -> channel.allLive(), 1);
+        assertEquals(SYMBOLS.length + 1, channel.snapshotsApplied());
+        awaitBooksMatchVenue();
+    }
+
+    /** Dispatches inline, but refuses a book update on request, as a full transport would. */
+    private final class DroppingSink extends AbstractNormalizedSink
+    {
+        private final UnsafeBuffer buffer = new UnsafeBuffer(ByteBuffer.allocateDirect(512));
+        private final NormalizedDispatcher dispatcher;
+        private int length;
+
+        DroppingSink(final NormalizedDispatcher dispatcher, final MetricsRegistry metrics)
+        {
+            super(BackPressurePolicy.DROP_AND_MARK_STALE, metrics, "test");
+            this.dispatcher = dispatcher;
+        }
+
+        protected boolean tryClaim(final int templateId, final int length)
+        {
+            if (dropNextBookUpdate && templateId == BookUpdateEncoder.TEMPLATE_ID)
+            {
+                dropNextBookUpdate = false;
+                return false;
+            }
+            this.length = length;
+            return true;
+        }
+
+        protected MutableDirectBuffer claimBuffer()
+        {
+            return buffer;
+        }
+
+        protected int claimOffset()
+        {
+            return 0;
+        }
+
+        protected void commitClaim()
+        {
+            dispatcher.onMessage(buffer, 0, length);
+        }
+    }
+
+    @Test
+    void outputDroppedUnderBackPressureResyncsThatSymbol()
+    {
+        start();
+        pumpWhilePublishing(() -> channel.allLive(), 3);
+        awaitBooksMatchVenue();
+        events.clear();
+
+        dropNextBookUpdate = true;
+        final long[] best = venue.top("ETHUSDT", true, 1).get(0);
+        venue.update("ETHUSDT", new long[][]{ { best[0], best[1] + 5 } }, new long[0][]);
+        final long eth = channel.instrumentId(1);
+        pump(() -> events.contains(FeedEventType.BOOK_STALE + ":" + eth), "ETHUSDT stale");
+        assertTrue(books.book(BookType.MBP, eth).isStale());
+        assertTrue(channel.isLive(0) && channel.isLive(2), "the others are unaffected");
+
         pumpWhilePublishing(() -> channel.allLive(), 1);
         assertEquals(SYMBOLS.length + 1, channel.snapshotsApplied());
         awaitBooksMatchVenue();

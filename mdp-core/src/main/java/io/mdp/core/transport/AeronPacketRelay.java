@@ -73,7 +73,12 @@ public final class AeronPacketRelay implements FeedDecoder
         final int frameLength = length + AeronPacketSource.FRAME_HEADER_LENGTH;
         if (frameLength <= publication.maxPayloadLength())
         {
-            if (publication.tryClaim(frameLength, claim) > 0)
+            long result = publication.tryClaim(frameLength, claim);
+            if (result == ExclusivePublication.ADMIN_ACTION)
+            {
+                result = publication.tryClaim(frameLength, claim); // moved to the next term: not back-pressure
+            }
+            if (result > 0)
             {
                 final MutableDirectBuffer out = claim.buffer();
                 final int o = claim.offset();
@@ -88,7 +93,12 @@ public final class AeronPacketRelay implements FeedDecoder
         {
             frame.putLong(0, receiveTimeNs, ByteOrder.LITTLE_ENDIAN);
             frame.putBytes(AeronPacketSource.FRAME_HEADER_LENGTH, buffer, offset, length);
-            if (publication.offer(frame, 0, frameLength) > 0)
+            long result = publication.offer(frame, 0, frameLength);
+            if (result == ExclusivePublication.ADMIN_ACTION)
+            {
+                result = publication.offer(frame, 0, frameLength);
+            }
+            if (result > 0)
             {
                 MetricsRegistry.increment(forwarded);
                 return;
