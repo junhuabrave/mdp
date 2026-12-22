@@ -28,13 +28,13 @@ class ApiClientTest
     private static final int MESSAGES = 200;
 
     /**
-     * The server is gone without a close frame while messages are still waiting to be read. The JDK reports this
-     * as an IOException, a close or an InternalError, depending on timing; for a client all mean the same.
+     * The server is gone without a close frame while messages are still waiting to be read. The client gets all
+     * of them and then learns of the close. The JDK's WebSocket client fails this in several ways, all rare.
      */
     @Test
     void aConnectionCutWithMessagesUnreadIsReportedAsClosed() throws Exception
     {
-        for (int i = 0; i < ROUNDS; i++) // the InternalError is a race: it takes many tries to meet it
+        for (int i = 0; i < ROUNDS; i++) // failures here are races, met once in many tries
         {
             cutConnectionWithMessagesUnread();
         }
@@ -65,7 +65,7 @@ class ApiClientTest
             Thread.sleep(2);
             client.resumeReading();
             assertEquals(1006, client.closed().get(5, TimeUnit.SECONDS));
-            // the last message may be missing: the JDK can lose it in the same race
+            assertEquals(MESSAGES, messages.get(), "what had arrived is still delivered");
         }
     }
 

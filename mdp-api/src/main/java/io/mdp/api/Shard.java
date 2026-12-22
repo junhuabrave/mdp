@@ -146,8 +146,7 @@ final class Shard implements Agent
         }
         for (final Session session : sessions)
         {
-            session.channel.writeAndFlush(new CloseWebSocketFrame(WebSocketCloseStatus.ENDPOINT_UNAVAILABLE))
-                .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+            ClientHandler.sayGoodbye(session.channel, new CloseWebSocketFrame(WebSocketCloseStatus.ENDPOINT_UNAVAILABLE));
         }
         sessions.clear();
     }

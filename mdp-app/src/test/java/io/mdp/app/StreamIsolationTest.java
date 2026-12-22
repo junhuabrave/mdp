@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class StreamIsolationTest
 {
-    private static final int TERM = 4 * 1024 * 1024;
+    private static final int TERM = 8 * 1024 * 1024;
     private static final int BYTES_PER_SECOND = 1_000_000;
 
     @Test
@@ -68,11 +68,12 @@ class StreamIsolationTest
             });
             reader.start();
 
-            // more than a full window (half a term), at a steady rate
+            // more than a full window (half a term), at a steady rate; the stuck consumer must be gone within the
+            // last quarter of the window, about a second, which leaves room for a slow CI machine
             final UnsafeBuffer message = new UnsafeBuffer(new byte[992]); // 1,024 bytes with the frame header
             final long start = System.nanoTime();
             int refused = 0;
-            for (long sent = 0; sent < TERM; sent += 1024)
+            for (long sent = 0; sent < TERM * 5L / 8; sent += 1024)
             {
                 while (System.nanoTime() - start < sent * 1_000_000_000L / BYTES_PER_SECOND)
                 {

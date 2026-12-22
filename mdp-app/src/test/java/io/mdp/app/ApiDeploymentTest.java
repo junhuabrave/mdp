@@ -57,6 +57,9 @@ class ApiDeploymentTest
         venue.seed("BTCUSDT", MID, TICK, 150);
 
         // independent consumers that must not notice anything the API does
+        // The output windows (half a term) hold more than the whole test sends. With a smaller one, a CI machine
+        // that freezes for a second makes the simulator catch up in one burst, and the normalizer drops messages
+        // by design. SnapshotPublisherAgentTest covers crossing terms; StreamIsolationTest covers stuck consumers.
         final FeedHandlerApp cmeWatch = FeedHandlerApp.start(consumer(aeronDir, 1001), new BookListener() { });
         final FeedHandlerApp binanceWatch = FeedHandlerApp.start(consumer(aeronDir, 1011), new BookListener() { });
         final FeedHandlerApp cme = FeedHandlerApp.start(MdpConfig.of(
@@ -67,7 +70,7 @@ class ApiDeploymentTest
             "mdp.channel.310.incremental.A", "udp://127.0.0.1:41500",
             "mdp.channel.310.incremental.B", "udp://127.0.0.1:41501",
             "mdp.channel.310.snapshot.A", "udp://127.0.0.1:41510",
-            "mdp.output.aeron.channel", "aeron:ipc?term-length=1m", // crosses terms: that must not lose anything
+            "mdp.output.aeron.channel", "aeron:ipc?term-length=8m", // see below
             "mdp.output.aeron.streamId", "1001",
             "mdp.output.snapshot.streamId", "1002",
             "mdp.output.snapshot.intervalMillis", "100",

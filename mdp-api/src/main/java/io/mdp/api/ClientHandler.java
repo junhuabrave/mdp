@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -38,10 +39,12 @@ final class ClientHandler extends ChannelInboundHandlerAdapter
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_REQUESTS_IN_FLIGHT = 64;
     private static final long AUTH_TIMEOUT_SECONDS = 5;
+    static final long CLOSE_TIMEOUT_MILLIS = 1000;
 
     private final Shard shard;
     private final Entitlements entitlements;
     private boolean upgraded;
+    private boolean closing;
     private Session session;
     private ScheduledFuture<?> authTimeout;
 
@@ -77,6 +80,10 @@ final class ClientHandler extends ChannelInboundHandlerAdapter
     {
         try
         {
+            if (closing)
+            {
+                return; // only the client's answer to our close frame matters now, and Netty handles that
+            }
             if (message instanceof final TextWebSocketFrame text)
             {
                 onRequest(ctx, text.text());
@@ -250,8 +257,30 @@ final class ClientHandler extends ChannelInboundHandlerAdapter
         ctx.writeAndFlush(new TextWebSocketFrame(Shard.errorMessage(id, null, code, message).toString()));
     }
 
-    private static void close(final ChannelHandlerContext ctx, final WebSocketCloseStatus status, final String reason)
+    private void close(final ChannelHandlerContext ctx, final WebSocketCloseStatus status, final String reason)
     {
-        ctx.writeAndFlush(new CloseWebSocketFrame(status.code(), reason)).addListener(ChannelFutureListener.CLOSE);
+        if (closing)
+        {
+            return;
+        }
+        closing = true;
+        if (null != session)
+        {
+            shard.submit(new Shard.Request.Closed(session)); // no more market data
+        }
+        sayGoodbye(ctx.channel(), new CloseWebSocketFrame(status.code(), reason));
+    }
+
+    /**
+     * Sends a close frame and leaves the client a moment to read up to it. The connection is closed when the
+     * client answers (by Netty's handler) or when the time is up. Closing at once can cost the client the
+     * reason, along with anything else it had not read yet.
+     */
+    static void sayGoodbye(final Channel channel, final CloseWebSocketFrame frame)
+    {
+        channel.writeAndFlush(frame);
+        final ScheduledFuture<?> timeout =
+            channel.eventLoop().schedule(() -> channel.close(), CLOSE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        channel.closeFuture().addListener((f) -> timeout.cancel(false));
     }
 }

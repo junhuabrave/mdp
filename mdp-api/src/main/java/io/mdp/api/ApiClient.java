@@ -3,27 +3,52 @@ package io.mdp.api;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.WebSocket;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import javax.net.ssl.SSLException;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketClientProtocolConfig;
+import io.netty.handler.codec.http.websocketx.WebSocketClientProtocolHandler;
+import io.netty.handler.codec.http.websocketx.WebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.util.concurrent.DefaultThreadFactory;
 
 /**
  * Reference client: how a consumer of the API keeps books. Used by the demo command and by the tests.
  * It knows only the JSON protocol, nothing of the server's classes.
+ * <p>
+ * It uses Netty rather than the JDK's WebSocket client. When a connection is cut with messages unread, that one
+ * can lose the last message or the close frame, fail with an InternalError, or never report the close at all.
  */
-public final class ApiClient implements WebSocket.Listener, AutoCloseable
+public final class ApiClient implements AutoCloseable
 {
     /** A client-side book: replaced by snapshots, changed by updates that are numbered without holes. */
     public static final class Book
@@ -88,20 +113,149 @@ public final class ApiClient implements WebSocket.Listener, AutoCloseable
     }
 
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+    private static final int TIMEOUT_MILLIS = 5000;
 
     private final Map<String, Book> books = new ConcurrentHashMap<>();
-    private final StringBuilder partial = new StringBuilder();
     private final CompletableFuture<Integer> closed = new CompletableFuture<>();
     private final Consumer<JsonNode> onMessage;
-    private final WebSocket socket;
-    private volatile boolean reading = true;
+    private final EventLoopGroup group = new NioEventLoopGroup(1, new DefaultThreadFactory("mdp-api-client", true));
+    private final Channel channel;
 
-    /** @param onMessage sees every message after the books are updated; called on the connection's thread */
+    /**
+     * Connects, or throws.
+     *
+     * @param onMessage sees every message after the books are updated; called on the connection's thread, so it
+     *                  must not send
+     */
     public ApiClient(final URI uri, final Consumer<JsonNode> onMessage)
     {
         this.onMessage = onMessage;
-        this.socket = HttpClient.newHttpClient().newWebSocketBuilder()
-            .connectTimeout(java.time.Duration.ofSeconds(5)).buildAsync(uri, this).join();
+        final CompletableFuture<Void> open = new CompletableFuture<>();
+        closed.whenComplete((code, error) ->
+        {
+            open.completeExceptionally(null != error ? error : new IOException("connection closed during the handshake"));
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+        });
+        try
+        {
+            final boolean secure = "wss".equalsIgnoreCase(uri.getScheme());
+            final int port = uri.getPort() > 0 ? uri.getPort() : secure ? 443 : 80;
+            final ChannelFuture connect = bootstrap(uri, port, secure, open).connect(uri.getHost(), port);
+            channel = connect.syncUninterruptibly().channel();
+            open.join();
+        }
+        catch (final SSLException ex)
+        {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+            throw new IllegalStateException(ex);
+        }
+        catch (final Throwable ex)
+        {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+            throw ex;
+        }
+    }
+
+    private Bootstrap bootstrap(
+        final URI uri, final int port, final boolean secure, final CompletableFuture<Void> open) throws SSLException
+    {
+        // Netty does not check that the certificate is for this host unless told to
+        final SslContext ssl = secure ?
+            SslContextBuilder.forClient().endpointIdentificationAlgorithm("HTTPS").build() : null;
+        return new Bootstrap()
+            .group(group)
+            .channel(NioSocketChannel.class)
+            .option(ChannelOption.TCP_NODELAY, true)
+            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, TIMEOUT_MILLIS)
+            .handler(new ChannelInitializer<SocketChannel>()
+            {
+                protected void initChannel(final SocketChannel ch)
+                {
+                    if (null != ssl)
+                    {
+                        ch.pipeline().addLast(ssl.newHandler(ch.alloc(), uri.getHost(), port));
+                    }
+                    ch.pipeline()
+                        .addLast(new HttpClientCodec())
+                        .addLast(new HttpObjectAggregator(64 * 1024))
+                        .addLast(new WebSocketClientProtocolHandler(WebSocketClientProtocolConfig.newBuilder()
+                            .webSocketUri(uri)
+                            .maxFramePayloadLength(MAX_MESSAGE_BYTES)
+                            .handshakeTimeoutMillis(TIMEOUT_MILLIS)
+                            .handleCloseFrames(false) // FrameHandler does: it wants the code
+                            .sendCloseFrame(null)
+                            .build()))
+                        .addLast(new WebSocketFrameAggregator(MAX_MESSAGE_BYTES))
+                        .addLast(new FrameHandler(open));
+                }
+            });
+    }
+
+    /** On the connection's thread. Pings are answered by Netty. */
+    private final class FrameHandler extends SimpleChannelInboundHandler<WebSocketFrame>
+    {
+        private final CompletableFuture<Void> open;
+        private int closeCode = 1006;
+        private Throwable failure;
+
+        private FrameHandler(final CompletableFuture<Void> open)
+        {
+            this.open = open;
+        }
+
+        public void userEventTriggered(final ChannelHandlerContext ctx, final Object event)
+        {
+            if (event == WebSocketClientProtocolHandler.ClientHandshakeStateEvent.HANDSHAKE_COMPLETE)
+            {
+                open.complete(null);
+            }
+        }
+
+        protected void channelRead0(final ChannelHandlerContext ctx, final WebSocketFrame frame)
+        {
+            if (frame instanceof final TextWebSocketFrame text)
+            {
+                final JsonNode message;
+                try
+                {
+                    message = JSON.readTree(text.text());
+                }
+                catch (final IOException ex) // not to be mistaken for a network error
+                {
+                    throw new IllegalStateException("bad message: " + text.text(), ex);
+                }
+                onMessage(message);
+            }
+            else if (frame instanceof final CloseWebSocketFrame close)
+            {
+                closeCode = close.statusCode() < 0 ? 1005 : close.statusCode();
+                ctx.writeAndFlush(close.retain()).addListener(ChannelFutureListener.CLOSE);
+            }
+        }
+
+        public void channelInactive(final ChannelHandlerContext ctx)
+        {
+            if (null == failure)
+            {
+                closed.complete(closeCode);
+            }
+            else
+            {
+                closed.completeExceptionally(failure);
+            }
+        }
+
+        public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause)
+        {
+            // An IOException is the network's way to say closed, once open. Anything else is a failed handshake,
+            // a bad message or a bug in our own message handler, and must surface.
+            if (null == failure && !(open.isDone() && cause instanceof IOException))
+            {
+                failure = cause;
+            }
+            ctx.close();
+        }
     }
 
     public void authenticate(final String token)
@@ -133,7 +287,7 @@ public final class ApiClient implements WebSocket.Listener, AutoCloseable
 
     public void sendText(final String text)
     {
-        socket.sendText(text, true).join();
+        channel.writeAndFlush(new TextWebSocketFrame(text)).syncUninterruptibly();
     }
 
     /** Access from {@code onMessage}, or once the connection is quiet. */
@@ -145,42 +299,18 @@ public final class ApiClient implements WebSocket.Listener, AutoCloseable
     /** Stop taking data off the socket, as a stuck client would. */
     public void pauseReading()
     {
-        reading = false;
+        channel.config().setAutoRead(false);
     }
 
     public void resumeReading()
     {
-        reading = true;
-        socket.request(1);
+        channel.config().setAutoRead(true);
     }
 
     /** Completes with the close code; 1006 if the connection just went away. */
     public CompletableFuture<Integer> closed()
     {
         return closed;
-    }
-
-    public CompletionStage<?> onText(final WebSocket webSocket, final CharSequence data, final boolean last)
-    {
-        partial.append(data);
-        if (last)
-        {
-            final String text = partial.toString();
-            partial.setLength(0);
-            try
-            {
-                onMessage(JSON.readTree(text));
-            }
-            catch (final IOException ex)
-            {
-                throw new IllegalStateException("bad message: " + text, ex);
-            }
-        }
-        if (reading)
-        {
-            webSocket.request(1);
-        }
-        return null;
     }
 
     private void onMessage(final JsonNode m)
@@ -197,29 +327,9 @@ public final class ApiClient implements WebSocket.Listener, AutoCloseable
         onMessage.accept(m);
     }
 
-    public CompletionStage<?> onClose(final WebSocket webSocket, final int statusCode, final String reason)
-    {
-        closed.complete(statusCode);
-        return null;
-    }
-
-    public void onError(final WebSocket webSocket, final Throwable error)
-    {
-        // The JDK can report a connection cut while messages are unread as an InternalError. Anything else comes
-        // from our own message handler and is a bug to surface.
-        if (error instanceof IOException || error instanceof InternalError)
-        {
-            closed.complete(1006);
-        }
-        else
-        {
-            closed.completeExceptionally(error);
-        }
-    }
-
     public void close()
     {
-        socket.abort();
+        channel.close(); // without a goodbye
     }
 
     /** Demo: prints each symbol's best prices once a second until the server goes away. */

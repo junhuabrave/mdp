@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 import io.aeron.Aeron;
 import io.netty.bootstrap.ServerBootstrap;
@@ -181,8 +182,14 @@ public final class ApiServer implements AutoCloseable
         LOG.log(System.Logger.Level.INFO, "API listening on " + serverChannel.localAddress() + PATH);
     }
 
-    private static void shutdown(final NioEventLoopGroup acceptor, final NioEventLoopGroup io)
+    private void shutdown(final NioEventLoopGroup acceptor, final NioEventLoopGroup io)
     {
+        // the network threads must outlive the goodbyes: see ClientHandler.sayGoodbye
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ClientHandler.CLOSE_TIMEOUT_MILLIS);
+        while (connections.get() > 0 && System.nanoTime() < deadline)
+        {
+            LockSupport.parkNanos(1_000_000);
+        }
         acceptor.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         io.shutdownGracefully(100, 2000, TimeUnit.MILLISECONDS).awaitUninterruptibly(3, TimeUnit.SECONDS);
     }

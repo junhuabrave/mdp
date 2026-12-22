@@ -371,6 +371,27 @@ class ApiServerTest
         }
     }
 
+    /** Shutting down says goodbye the same way, but this needs no restart per try, and it takes many to lose the race. */
+    @Test
+    void aClientWithUnreadMessagesStillLearnsWhyItWasClosed() throws Exception
+    {
+        for (int round = 0; round < 200; round++)
+        {
+            try (Client client = new Client(server, null))
+            {
+                client.api.pauseReading();
+                for (int n = 0; n < 50; n++)
+                {
+                    client.api.unsubscribe(List.of(A)); // each is answered with an error: not authenticated
+                }
+                client.api.authenticate("wrong");
+                Thread.sleep(5);
+                client.api.resumeReading();
+                assertEquals(1008, client.api.closed().get(5, TimeUnit.SECONDS), "round " + round);
+            }
+        }
+    }
+
     @Test
     void clientsAreDroppedWhenTheMediaDriverDies() throws Exception
     {

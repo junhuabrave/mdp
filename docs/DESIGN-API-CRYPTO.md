@@ -470,6 +470,8 @@ How it differs from §4:
 | I-20 | A feed that dies was invisible: its books went on looking live | When the stream's publisher is gone, all its books go stale with reason `feed_disconnected`. After `kill -9` this takes about 10 s, Aeron's client liveness timeout; a clean stop is immediate |
 | I-21 | Reading the snapshot stream only while recovering (R3-3) hides quiet instruments after a restart, and gets the untethered subscription evicted just when it is needed | The API always reads it and skips images of synced books. On one host this costs little; for thousands of instruments over a network it should be revisited |
 | I-22 | If the media driver dies, the API would go on serving frozen books | It disconnects its clients and exits, for its supervisor to restart |
+| I-23 | The server closed connections right after its close frame, so a client with unread messages could miss the reason | It waits up to 1 s for the client's answer, also when shutting down. A stuck client is still cut off without a close frame |
+| I-24 | The JDK's WebSocket client mishandles a connection cut with messages unread: it can lose the last message, fail with an `InternalError`, or (about once in thousands of cuts) never report the close | The reference client uses Netty, as the crypto feeds do. Java consumers of the API should avoid the JDK client or add their own heartbeat timeout |
 
 Not done in step 3, still open:
 - More than one shard, SBE and gRPC encodings, delayed data, and entitlement changes while running (the files are read at startup).
