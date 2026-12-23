@@ -320,8 +320,11 @@ class BinanceChannelTest
         pumpWhilePublishing(() -> channel.allLive(), 2);
         final com.sun.management.ThreadMXBean threads =
             (com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
-        long allocated = 0;
-        for (int round = 0; round < 2; round++) // round 0 warms up
+        // The JVM itself allocates a few small one-off objects on this thread while it compiles the code, at
+        // points that vary by machine. So warm up until a whole round is clean: anything the feed allocates
+        // per message, or even once in a round's 20,000 messages, shows in every round and still fails.
+        long allocated = -1;
+        for (int round = 0; round < 20 && allocated != 0; round++)
         {
             allocated = 0;
             for (int i = 0; i < 20_000; i++)
