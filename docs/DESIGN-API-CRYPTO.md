@@ -472,6 +472,7 @@ How it differs from §4:
 | I-22 | If the media driver dies, the API would go on serving frozen books | It disconnects its clients and exits, for its supervisor to restart |
 | I-23 | The server closed connections right after its close frame, so a client with unread messages could miss the reason | It waits up to 1 s for the client's answer, also when shutting down. A stuck client is still cut off without a close frame |
 | I-24 | The JDK's WebSocket client mishandles a connection cut with messages unread: it can lose the last message, fail with an `InternalError`, or (about once in thousands of cuts) never report the close | The reference client uses Netty, as the crypto feeds do. Java consumers of the API should avoid the JDK client or add their own heartbeat timeout |
+| I-25 | The crypto WebSocket client (step 2) accepted any trusted certificate, whatever host it was for: Netty 4.1 does not check the host by default | `WsConnection` checks it, and so does the API's reference client. The REST client always did |
 
 Not done in step 3, still open:
 - More than one shard, SBE and gRPC encodings, delayed data, and entitlement changes while running (the files are read at startup).

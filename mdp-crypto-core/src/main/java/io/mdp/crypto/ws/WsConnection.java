@@ -4,6 +4,8 @@ import java.net.URI;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
+import javax.net.ssl.SSLException;
+
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -89,6 +91,22 @@ public final class WsConnection implements AutoCloseable
         final long reconnectMaxMs,
         final long idleTimeoutMs)
     {
+        this(name, uri, clock, ringBytes, maxFrameBytes, reconnectMinMs, reconnectMaxMs, idleTimeoutMs,
+            "wss".equalsIgnoreCase(uri.getScheme()) ? verifyingHost(SslContextBuilder.forClient()) : null);
+    }
+
+    /** @param sslContext null for a plain connection */
+    WsConnection(
+        final String name,
+        final URI uri,
+        final EpochNanoClock clock,
+        final int ringBytes,
+        final int maxFrameBytes,
+        final long reconnectMinMs,
+        final long reconnectMaxMs,
+        final long idleTimeoutMs,
+        final SslContext sslContext)
+    {
         this.name = name;
         this.uri = uri;
         this.clock = clock;
@@ -104,11 +122,20 @@ public final class WsConnection implements AutoCloseable
         }
         // one event-loop thread: the ring's single producer, across reconnects too
         this.group = new NioEventLoopGroup(1, new DefaultThreadFactory("mdp-ws-" + name, true));
+        this.sslContext = sslContext;
+    }
+
+    /**
+     * Netty checks that the certificate is trusted, but not that it is for the host we connect to, unless told
+     * to. Without this, anyone holding any valid certificate could pose as the venue.
+     */
+    static SslContext verifyingHost(final SslContextBuilder client)
+    {
         try
         {
-            this.sslContext = "wss".equalsIgnoreCase(uri.getScheme()) ? SslContextBuilder.forClient().build() : null;
+            return client.endpointIdentificationAlgorithm("HTTPS").build();
         }
-        catch (final Exception ex)
+        catch (final SSLException ex)
         {
             throw new IllegalStateException(ex);
         }

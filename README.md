@@ -44,7 +44,7 @@ The serving layer (subscription API and entitlements, with history to come) and 
 Requires JDK 21.
 
 ```bash
-./gradlew build                      # SBE codegen, compile, 75 tests (incl. end-to-end UDP, capture replay, late-joining consumer, fake Binance venue, API restart)
+./gradlew build                      # SBE codegen, compile, 77 tests (incl. end-to-end UDP, capture replay, late-joining consumer, fake Binance venue, API restart)
 ./gradlew installDist                # launchers: mdp-app/build/install/mdp-app/bin/mdp-app and the API's, mdp-api/build/install/mdp-api/bin/mdp-api
 ```
 
